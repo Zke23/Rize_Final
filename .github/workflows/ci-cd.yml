@@ -50,8 +50,13 @@ jobs:
       - name: Test API
         run: npm run test --workspace @matroom/api
 
+      - name: Export mobile web app
+        run: npm exec --workspace @matroom/mobile -- expo export --platform web
+        env:
+          EXPO_PUBLIC_API_URL: http://localhost:3000
+
   deploy:
-    name: Deploy API to Cloud Run
+    name: Deploy API and web app to Cloud Run
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: test
     runs-on: ubuntu-latest
@@ -114,3 +119,37 @@ jobs:
 
       - name: Smoke test deployed API
         run: curl --fail --show-error --retry 12 --retry-delay 10 --retry-connrefused "$MATROOM_SERVICE_URL/api/health"
+
+      - name: Set up Node.js for web build
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies for web build
+        run: npm ci
+
+      - name: Export web app
+        run: |
+          EXPO_PUBLIC_API_URL="$MATROOM_SERVICE_URL" npm exec --workspace @matroom/mobile -- expo export --platform web
+
+      - name: Deploy web app to Cloud Run
+        shell: bash
+        run: |
+          set -euo pipefail
+          gcloud run deploy matroom-web \
+            --source apps/mobile \
+            --project "$GCP_PROJECT_ID" \
+            --region "$GCP_REGION" \
+            --allow-unauthenticated \
+            --port 8080
+          web_url="$(gcloud run services describe matroom-web \
+            --project "$GCP_PROJECT_ID" \
+            --region "$GCP_REGION" \
+            --format='value(status.url)')"
+          echo "MATROOM_WEB_URL=$web_url" >> "$GITHUB_ENV"
+          echo "### Web showcase deployment" >> "$GITHUB_STEP_SUMMARY"
+          echo "Web URL: $web_url" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Smoke test deployed web app
+        run: curl --fail --show-error --retry 12 --retry-delay 10 --retry-connrefused "$MATROOM_WEB_URL/"
