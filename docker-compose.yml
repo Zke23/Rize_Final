@@ -35,7 +35,9 @@ services:
     restart: unless-stopped
     environment:
       API_PORT: 3000
+      VIDEO_STORAGE_DRIVER: ${VIDEO_STORAGE_DRIVER:-local}
       VIDEO_STORAGE_DIR: /app/uploads
+      GCS_BUCKET: ${GCS_BUCKET:-}
       DATABASE_URL: postgresql://${POSTGRES_USER:-matroom}:${POSTGRES_PASSWORD:-change-this-local-password}@postgres:5432/${POSTGRES_DB:-matroom}
       REDIS_URL: redis://redis:6379
     ports:

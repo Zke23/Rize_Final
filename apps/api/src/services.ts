@@ -6,10 +6,8 @@ export const database = new Pool({
   connectionString: config.databaseUrl,
 });
 
-export const cache = createClient({
-  url: config.redisUrl,
-});
+export const cache = config.redisUrl ? createClient({ url: config.redisUrl }) : null;
 
-cache.on("error", (error) => {
+cache?.on("error", (error) => {
   console.error("Redis client error:", error);
 });
