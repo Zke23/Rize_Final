@@ -182,6 +182,49 @@ function KingOfHillShowcase({
   );
 }
 
+function DailyLeaderboardShowcase({
+  videos,
+  error,
+}: {
+  videos: KingOfHillVideo[];
+  error: string;
+}) {
+  return (
+    <View style={styles.dailyLeaderboardSection}>
+      <View style={styles.dailyLeaderboardHeader}>
+        <View>
+          <Text style={styles.dailyLeaderboardTitle}>DAILY TOP 3</Text>
+          <Text style={styles.dailyLeaderboardSubtitle}>Clips uploaded today · UTC</Text>
+        </View>
+        <Text style={styles.dailyLeaderboardDate}>
+          {new Date().toISOString().slice(0, 10)}
+        </Text>
+      </View>
+      {error ? (
+        <Text style={styles.kingError}>{error}</Text>
+      ) : videos.length === 0 ? (
+        <Text style={styles.dailyLeaderboardEmpty}>
+          No nominated clips uploaded today yet.
+        </Text>
+      ) : (
+        <View style={styles.dailyLeaderboardList}>
+          {videos.map((video, index) => (
+            <View key={video.id} style={styles.dailyLeaderboardRow}>
+              <Text style={styles.dailyLeaderboardRank}>#{index + 1}</Text>
+              <Text style={styles.dailyLeaderboardVideo} numberOfLines={1}>
+                {video.title}
+              </Text>
+              <Text style={styles.dailyLeaderboardNominations}>
+                {video.nominations} nom.
+              </Text>
+            </View>
+          ))}
+        </View>
+      )}
+    </View>
+  );
+}
+
 interface KingOfHillCardProps {
   video: KingOfHillVideo;
   rank: number;
@@ -360,6 +403,8 @@ export default function VideoFeedScreen({ token }: VideoFeedScreenProps) {
   const [videos, setVideos] = useState<VideoClip[]>([]);
   const [kingOfHillVideos, setKingOfHillVideos] = useState<KingOfHillVideo[]>([]);
   const [kingOfHillError, setKingOfHillError] = useState("");
+  const [dailyLeaderboardVideos, setDailyLeaderboardVideos] = useState<KingOfHillVideo[]>([]);
+  const [dailyLeaderboardError, setDailyLeaderboardError] = useState("");
   const [myNominationId, setMyNominationId] = useState<string | null>(null);
   const [nominationVersion, setNominationVersion] = useState(0);
   const [hasMore, setHasMore] = useState(false);
@@ -385,6 +430,19 @@ export default function VideoFeedScreen({ token }: VideoFeedScreenProps) {
       setKingOfHillError("");
     } catch (loadError) {
       setKingOfHillError(errorMessage(loadError));
+    }
+  }, [token]);
+
+  const loadDailyLeaderboard = useCallback(async (): Promise<void> => {
+    try {
+      setDailyLeaderboardVideos(
+        parseKingOfHillVideos(
+          await apiRequest("/api/videos/daily-leaderboard", { token }),
+        ),
+      );
+      setDailyLeaderboardError("");
+    } catch (loadError) {
+      setDailyLeaderboardError(errorMessage(loadError));
     }
   }, [token]);
 
@@ -430,13 +488,18 @@ export default function VideoFeedScreen({ token }: VideoFeedScreenProps) {
     void loadKingOfHill();
   }, [loadKingOfHill]);
 
+  useEffect(() => {
+    void loadDailyLeaderboard();
+  }, [loadDailyLeaderboard]);
+
   const handleNominationChanged = useCallback(
     (videoId: string): void => {
       setMyNominationId(videoId);
       setNominationVersion((version) => version + 1);
       void loadKingOfHill();
+      void loadDailyLeaderboard();
     },
-    [loadKingOfHill],
+    [loadDailyLeaderboard, loadKingOfHill],
   );
 
   async function uploadVideo(): Promise<void> {
@@ -494,6 +557,12 @@ export default function VideoFeedScreen({ token }: VideoFeedScreenProps) {
             : `The upload failed (${response.status}).`;
         throw new Error(message);
       }
+      if (response.status === 202) {
+        Alert.alert(
+          "Clip submitted for review",
+          "Your clip will not appear in the feed until a platform admin approves it.",
+        );
+      }
       setCaption("");
       setIsUploadOpen(false);
       setIsRefreshing(true);
@@ -526,6 +595,10 @@ export default function VideoFeedScreen({ token }: VideoFeedScreenProps) {
         </Pressable>
       </View>
       <KingOfHillShowcase videos={kingOfHillVideos} error={kingOfHillError} />
+      <DailyLeaderboardShowcase
+        videos={dailyLeaderboardVideos}
+        error={dailyLeaderboardError}
+      />
 
       {isLoading && videos.length === 0 ? (
         <View style={styles.centerMessage}>
@@ -1093,6 +1166,62 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: "#25292c",
     backgroundColor: "#111416",
+  },
+  dailyLeaderboardSection: {
+    paddingHorizontal: 20,
+    paddingVertical: 9,
+    gap: 7,
+    borderBottomWidth: 1,
+    borderBottomColor: "#25292c",
+    backgroundColor: "#111416",
+  },
+  dailyLeaderboardHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  dailyLeaderboardTitle: {
+    color: "#e9a94f",
+    fontSize: 11,
+    fontWeight: "900",
+    letterSpacing: 1.3,
+  },
+  dailyLeaderboardSubtitle: {
+    color: "#7e878e",
+    fontSize: 10,
+    marginTop: 2,
+  },
+  dailyLeaderboardDate: {
+    color: "#7e878e",
+    fontSize: 10,
+  },
+  dailyLeaderboardEmpty: {
+    color: "#a9b0b4",
+    fontSize: 11,
+  },
+  dailyLeaderboardList: {
+    gap: 5,
+  },
+  dailyLeaderboardRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  dailyLeaderboardRank: {
+    width: 23,
+    color: "#e9a94f",
+    fontSize: 11,
+    fontWeight: "900",
+  },
+  dailyLeaderboardVideo: {
+    flex: 1,
+    color: "#e5e6e3",
+    fontSize: 11,
+    fontWeight: "700",
+  },
+  dailyLeaderboardNominations: {
+    color: "#7e878e",
+    fontSize: 10,
   },
   kingHeader: {
     flexDirection: "row",

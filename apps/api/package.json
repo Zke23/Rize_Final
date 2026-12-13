@@ -10,6 +10,7 @@
     "test": "npm run build && node --test test/*.test.cjs"
   },
   "dependencies": {
+    "@google/genai": "^3.9.0",
     "@google-cloud/storage": "^9.0.0",
     "cors": "^2.8.6",
     "dotenv": "^18.0.10",

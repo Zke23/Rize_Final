@@ -66,6 +66,7 @@ jobs:
       GCP_DATABASE_SECRET: ${{ vars.GCP_DATABASE_SECRET || 'DATABASE_URL' }}
       GCS_BUCKET: ${{ vars.GCS_BUCKET }}
       CLOUD_SQL_INSTANCE: ${{ vars.CLOUD_SQL_INSTANCE }}
+      VERTEX_AI_MODEL: ${{ vars.VERTEX_AI_MODEL || 'gemini-3.8-flash' }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -95,7 +96,7 @@ jobs:
             --region "$GCP_REGION"
             --allow-unauthenticated
             --service-account "$GCP_RUNTIME_SERVICE_ACCOUNT"
-            --set-env-vars "VIDEO_STORAGE_DRIVER=gcs,GCS_BUCKET=$GCS_BUCKET"
+            --set-env-vars "VIDEO_STORAGE_DRIVER=gcs,GCS_BUCKET=$GCS_BUCKET,GOOGLE_CLOUD_PROJECT=$GCP_PROJECT_ID,GOOGLE_CLOUD_LOCATION=global,VERTEX_AI_MODEL=$VERTEX_AI_MODEL"
             --set-secrets "DATABASE_URL=$GCP_DATABASE_SECRET:latest"
           )
           if [[ -n "${CLOUD_SQL_INSTANCE:-}" ]]; then

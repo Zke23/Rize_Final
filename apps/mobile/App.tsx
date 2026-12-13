@@ -13,12 +13,19 @@ import {
   View,
 } from "react-native";
 import { ApiError, apiRequest, errorMessage, isRecord } from "./api";
+import ModerationScreen from "./ModerationScreen";
 import VideoFeedScreen from "./VideoFeedScreen";
 
 const sessionStorageKey = "matroom.session";
 
 type AuthMode = "register" | "login";
-type MainTab = "feed" | "community" | "messages" | "profile";
+type MainTab =
+  | "feed"
+  | "community"
+  | "notifications"
+  | "moderation"
+  | "messages"
+  | "profile";
 
 interface Profile {
   weightClass: string;
@@ -31,6 +38,7 @@ interface ProfileResponse {
   kingOfHillBadgeCount: number;
   followerCount: number;
   followingCount: number;
+  isAdmin: boolean;
 }
 
 interface WrestlerSummary {
@@ -52,6 +60,52 @@ interface ProfileVideo {
   id: string;
   caption: string;
   createdAt: string;
+}
+
+interface InAppNotification {
+  id: string;
+  type: "daily_top_three" | "king_of_hill";
+  videoCaption: string;
+  createdAt: string;
+  readAt: string | null;
+}
+
+interface NotificationsResponse {
+  notifications: InAppNotification[];
+  unreadCount: number;
+}
+
+function parseNotifications(value: unknown): NotificationsResponse {
+  if (
+    !isRecord(value) ||
+    !Array.isArray(value.notifications) ||
+    typeof value.unreadCount !== "number" ||
+    !Number.isSafeInteger(value.unreadCount) ||
+    value.unreadCount < 0
+  ) {
+    throw new Error("The API returned an invalid notifications response.");
+  }
+  const notifications = value.notifications.map((notification): InAppNotification => {
+    if (
+      !isRecord(notification) ||
+      typeof notification.id !== "string" ||
+      (notification.type !== "daily_top_three" &&
+        notification.type !== "king_of_hill") ||
+      typeof notification.videoCaption !== "string" ||
+      typeof notification.createdAt !== "string" ||
+      (notification.readAt !== null && typeof notification.readAt !== "string")
+    ) {
+      throw new Error("The API returned an invalid notification.");
+    }
+    return {
+      id: notification.id,
+      type: notification.type,
+      videoCaption: notification.videoCaption,
+      createdAt: notification.createdAt,
+      readAt: notification.readAt,
+    };
+  });
+  return { notifications, unreadCount: value.unreadCount };
 }
 
 function parseSession(value: unknown): SessionResponse {
@@ -82,14 +136,21 @@ function parseProfile(value: unknown): ProfileResponse {
     followerCount < 0 ||
     typeof followingCount !== "number" ||
     !Number.isSafeInteger(followingCount) ||
-    followingCount < 0
+    followingCount < 0 ||
+    typeof value.isAdmin !== "boolean"
   ) {
     throw new Error("The API returned invalid profile counts.");
   }
 
   const profile = value.profile;
   if (profile === null) {
-    return { profile: null, kingOfHillBadgeCount, followerCount, followingCount };
+    return {
+      profile: null,
+      kingOfHillBadgeCount,
+      followerCount,
+      followingCount,
+      isAdmin: value.isAdmin,
+    };
   }
   if (
     !isRecord(profile) ||
@@ -108,6 +169,7 @@ function parseProfile(value: unknown): ProfileResponse {
     kingOfHillBadgeCount,
     followerCount,
     followingCount,
+    isAdmin: value.isAdmin,
   };
 }
 
@@ -182,6 +244,8 @@ export default function App() {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [sessionToken, setSessionToken] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<MainTab>("feed");
+  const [notificationUnreadCount, setNotificationUnreadCount] = useState(0);
+  const [isAdmin, setIsAdmin] = useState(false);
   const [profile, setProfile] = useState<Profile>({
     weightClass: "",
     school: "",
@@ -209,6 +273,7 @@ export default function App() {
       setKingOfHillBadgeCount(profileResponse.kingOfHillBadgeCount);
       setFollowerCount(profileResponse.followerCount);
       setFollowingCount(profileResponse.followingCount);
+      setIsAdmin(profileResponse.isAdmin);
       setHasProfile(profileResponse.profile !== null);
       setProfileReady(true);
     } catch (loadError) {
@@ -315,6 +380,7 @@ export default function App() {
       setKingOfHillBadgeCount(savedProfile.kingOfHillBadgeCount);
       setFollowerCount(savedProfile.followerCount);
       setFollowingCount(savedProfile.followingCount);
+      setIsAdmin(savedProfile.isAdmin);
       setHasProfile(true);
       setNotice("Profile saved.");
     } catch (saveError) {
@@ -344,6 +410,8 @@ export default function App() {
       setKingOfHillBadgeCount(0);
       setFollowerCount(0);
       setFollowingCount(0);
+      setNotificationUnreadCount(0);
+      setIsAdmin(false);
       setAuthMode("login");
       setActiveTab("feed");
     } catch (signOutError) {
@@ -395,6 +463,13 @@ export default function App() {
               <VideoFeedScreen token={sessionToken} />
             ) : activeTab === "community" ? (
               <CommunityScreen token={sessionToken} />
+            ) : activeTab === "notifications" ? (
+              <NotificationsScreen
+                token={sessionToken}
+                onUnreadCountChange={setNotificationUnreadCount}
+              />
+            ) : activeTab === "moderation" && isAdmin ? (
+              <ModerationScreen token={sessionToken} />
             ) : activeTab === "messages" ? (
               <MessagesScreen />
             ) : (
@@ -414,7 +489,12 @@ export default function App() {
               />
             )}
           </View>
-          <BottomNavigation activeTab={activeTab} onChange={setActiveTab} />
+          <BottomNavigation
+            activeTab={activeTab}
+            isAdmin={isAdmin}
+            unreadCount={notificationUnreadCount}
+            onChange={setActiveTab}
+          />
         </View>
       ) : (
         <ScrollView
@@ -857,6 +937,124 @@ function CommunityScreen({ token }: { token: string }) {
   );
 }
 
+function NotificationsScreen({
+  token,
+  onUnreadCountChange,
+}: {
+  token: string;
+  onUnreadCountChange: (count: number) => void;
+}) {
+  const [notifications, setNotifications] = useState<InAppNotification[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [isLoading, setIsLoading] = useState(true);
+  const [isMarkingRead, setIsMarkingRead] = useState(false);
+  const [error, setError] = useState("");
+
+  const loadNotifications = useCallback(async (): Promise<void> => {
+    setError("");
+    try {
+      const result = parseNotifications(
+        await apiRequest("/api/notifications", { token }),
+      );
+      setNotifications(result.notifications);
+      setUnreadCount(result.unreadCount);
+      onUnreadCountChange(result.unreadCount);
+    } catch (loadError) {
+      setError(errorMessage(loadError));
+    } finally {
+      setIsLoading(false);
+    }
+  }, [onUnreadCountChange, token]);
+
+  useEffect(() => {
+    void loadNotifications();
+  }, [loadNotifications]);
+
+  async function markAllAsRead(): Promise<void> {
+    setError("");
+    setIsMarkingRead(true);
+    try {
+      await apiRequest("/api/notifications/read", {
+        token,
+        method: "POST",
+      });
+      await loadNotifications();
+    } catch (markError) {
+      setError(errorMessage(markError));
+    } finally {
+      setIsMarkingRead(false);
+    }
+  }
+
+  return (
+    <ScrollView contentContainerStyle={styles.notificationsScreen}>
+      <View style={styles.notificationsHeader}>
+        <View>
+          <Text style={styles.eyebrow}>MATROOM</Text>
+          <Text style={styles.title}>Alerts</Text>
+          <Text style={styles.description}>
+            Updates when your clips reach the daily top three or win King of the Hill.
+          </Text>
+        </View>
+        {unreadCount > 0 ? (
+          <Pressable
+            accessibilityRole="button"
+            disabled={isMarkingRead}
+            onPress={() => void markAllAsRead()}
+            style={[styles.markReadButton, isMarkingRead && styles.disabledButton]}
+          >
+            <Text style={styles.markReadButtonText}>
+              {isMarkingRead ? "Saving..." : "Mark all read"}
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+      {error ? <Text style={styles.error}>{error}</Text> : null}
+      {isLoading ? (
+        <ActivityIndicator color="#f3a64a" />
+      ) : notifications.length === 0 ? (
+        <Text style={styles.description}>You do not have any alerts yet.</Text>
+      ) : (
+        <View style={styles.notificationList}>
+          {notifications.map((notification) => (
+            <View
+              key={notification.id}
+              style={[
+                styles.notificationCard,
+                notification.readAt === null && styles.notificationCardUnread,
+              ]}
+            >
+              <View style={styles.notificationCardHeader}>
+                <Text style={styles.notificationType}>
+                  {notification.type === "daily_top_three"
+                    ? "DAILY TOP 3"
+                    : "KING OF THE HILL"}
+                </Text>
+                {notification.readAt === null ? (
+                  <Text style={styles.unreadLabel}>NEW</Text>
+                ) : null}
+              </View>
+              <Text style={styles.notificationMessage}>
+                {notification.type === "daily_top_three"
+                  ? "Your clip entered today's top three."
+                  : "Your clip won King of the Hill."}
+              </Text>
+              {notification.videoCaption ? (
+                <Text style={styles.notificationCaption} numberOfLines={2}>
+                  {notification.videoCaption}
+                </Text>
+              ) : null}
+              <Text style={styles.notificationDate}>
+                {new Date(notification.createdAt).toLocaleString()}
+              </Text>
+            </View>
+          ))}
+        </View>
+      )}
+    </ScrollView>
+  );
+}
+
 function MessagesScreen() {
   return (
     <View style={styles.messagesScreen}>
@@ -871,13 +1069,25 @@ function MessagesScreen() {
 
 interface BottomNavigationProps {
   activeTab: MainTab;
+  isAdmin: boolean;
+  unreadCount: number;
   onChange: (tab: MainTab) => void;
 }
 
-function BottomNavigation({ activeTab, onChange }: BottomNavigationProps) {
+function BottomNavigation({
+  activeTab,
+  isAdmin,
+  unreadCount,
+  onChange,
+}: BottomNavigationProps) {
   const tabs: { id: MainTab; label: string }[] = [
     { id: "feed", label: "Feed" },
     { id: "community", label: "Community" },
+    {
+      id: "notifications",
+      label: unreadCount > 0 ? `Alerts (${unreadCount})` : "Alerts",
+    },
+    ...(isAdmin ? [{ id: "moderation" as const, label: "Review" }] : []),
     { id: "messages", label: "Messages" },
     { id: "profile", label: "Profile" },
   ];
@@ -1070,6 +1280,74 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     padding: 28,
     gap: 14,
+  },
+  notificationsScreen: {
+    flexGrow: 1,
+    padding: 20,
+    paddingBottom: 28,
+    gap: 16,
+  },
+  notificationsHeader: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    justifyContent: "space-between",
+    gap: 12,
+  },
+  markReadButton: {
+    minHeight: 36,
+    justifyContent: "center",
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: "#70532e",
+    paddingHorizontal: 10,
+  },
+  markReadButtonText: {
+    color: "#f3a64a",
+    fontSize: 11,
+    fontWeight: "800",
+  },
+  notificationList: {
+    gap: 10,
+  },
+  notificationCard: {
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: "#303438",
+    backgroundColor: "#191c1f",
+    padding: 15,
+    gap: 7,
+  },
+  notificationCardUnread: {
+    borderColor: "#70532e",
+  },
+  notificationCardHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  notificationType: {
+    color: "#f3a64a",
+    fontSize: 11,
+    fontWeight: "900",
+    letterSpacing: 1,
+  },
+  unreadLabel: {
+    color: "#f3a64a",
+    fontSize: 10,
+    fontWeight: "900",
+  },
+  notificationMessage: {
+    color: "#f4f4f1",
+    fontSize: 14,
+    fontWeight: "700",
+  },
+  notificationCaption: {
+    color: "#b1b5b8",
+    fontSize: 13,
+  },
+  notificationDate: {
+    color: "#8e9397",
+    fontSize: 11,
   },
   bottomNavigation: {
     minHeight: 62,

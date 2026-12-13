@@ -2,9 +2,13 @@ const assert = require("node:assert/strict");
 const { after, before, test } = require("node:test");
 const { once } = require("node:events");
 const { randomUUID } = require("node:crypto");
+const { mkdir } = require("node:fs/promises");
 const { app } = require("../dist/app.js");
+const { config } = require("../dist/config.js");
 const { initializeSchema } = require("../dist/schema.js");
 const { database } = require("../dist/services.js");
+const { removeVideo } = require("../dist/video-storage.js");
+const { parseVideoClassification } = require("../dist/video-moderation.js");
 
 let server;
 let baseUrl;
@@ -166,6 +170,242 @@ test("King of the Hill badges accumulate once per distinct winning video", async
   }
 });
 
+test("daily top-three and King of the Hill alerts persist and can be marked read", async () => {
+  const ownerEmail = `ci-${randomUUID()}@example.com`;
+  const voterEmail = `ci-${randomUUID()}@example.com`;
+  const emails = [ownerEmail, voterEmail];
+  const password = "test-password-123";
+  let ownerToken;
+  let voterToken;
+
+  try {
+    const ownerRegistration = await fetch(`${baseUrl}/api/auth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: ownerEmail, password }),
+    });
+    assert.equal(ownerRegistration.status, 201);
+    ownerToken = (await ownerRegistration.json()).token;
+
+    const voterRegistration = await fetch(`${baseUrl}/api/auth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: voterEmail, password }),
+    });
+    assert.equal(voterRegistration.status, 201);
+    voterToken = (await voterRegistration.json()).token;
+
+    const ownerResult = await database.query(
+      "SELECT id FROM app_users WHERE email = $1",
+      [ownerEmail],
+    );
+    const videoId = randomUUID();
+    await database.query(
+      `INSERT INTO videos (id, user_id, file_name, mime_type, caption)
+       VALUES ($1, $2, $3, 'video/mp4', 'Notification test clip')`,
+      [videoId, ownerResult.rows[0].id, `notifications-${videoId}.mp4`],
+    );
+
+    const nominationUrl = `${baseUrl}/api/videos/${videoId}/nomination`;
+    const nomination = await fetch(nominationUrl, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${voterToken}` },
+    });
+    assert.equal(nomination.status, 200);
+
+    const leaderboard = await fetch(`${baseUrl}/api/videos/daily-leaderboard`, {
+      headers: { authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(leaderboard.status, 200);
+    assert.equal((await leaderboard.json()).videos[0].id, videoId);
+
+    const notificationUrl = `${baseUrl}/api/notifications`;
+    const firstList = await fetch(notificationUrl, {
+      headers: { authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(firstList.status, 200);
+    const firstResult = await firstList.json();
+    assert.equal(firstResult.unreadCount, 2);
+    assert.deepEqual(
+      firstResult.notifications.map((notification) => notification.type).sort(),
+      ["daily_top_three", "king_of_hill"],
+    );
+
+    const repeatedNomination = await fetch(nominationUrl, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${voterToken}` },
+    });
+    assert.equal(repeatedNomination.status, 200);
+    const repeatedList = await fetch(notificationUrl, {
+      headers: { authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal((await repeatedList.json()).notifications.length, 2);
+
+    const markRead = await fetch(`${baseUrl}/api/notifications/read`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(markRead.status, 200);
+    assert.equal((await markRead.json()).updatedCount, 2);
+    const readList = await fetch(notificationUrl, {
+      headers: { authorization: `Bearer ${ownerToken}` },
+    });
+    const readResult = await readList.json();
+    assert.equal(readResult.unreadCount, 0);
+    assert.ok(readResult.notifications.every((notification) => notification.readAt));
+  } finally {
+    await database.query("DELETE FROM app_users WHERE email = ANY($1::text[])", [emails]);
+  }
+});
+
+test("unavailable moderation keeps uploads private until an admin approves or rejects", async () => {
+  const uploaderEmail = `ci-${randomUUID()}@example.com`;
+  const viewerEmail = `ci-${randomUUID()}@example.com`;
+  const adminEmail = `ci-${randomUUID()}@example.com`;
+  const emails = [uploaderEmail, viewerEmail, adminEmail];
+  const password = "test-password-123";
+  const storedFiles = [];
+  let uploaderToken;
+  let viewerToken;
+  let adminToken;
+
+  try {
+    await mkdir(config.videoUploadDir, { recursive: true });
+    for (const [email, assignToken] of [
+      [uploaderEmail, (token) => (uploaderToken = token)],
+      [viewerEmail, (token) => (viewerToken = token)],
+      [adminEmail, (token) => (adminToken = token)],
+    ]) {
+      const registration = await fetch(`${baseUrl}/api/auth/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email, password }),
+      });
+      assert.equal(registration.status, 201);
+      assignToken((await registration.json()).token);
+    }
+
+    await database.query("UPDATE app_users SET is_admin = TRUE WHERE email = $1", [
+      adminEmail,
+    ]);
+    const adminProfile = await fetch(`${baseUrl}/api/profile`, {
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal((await adminProfile.json()).isAdmin, true);
+
+    async function uploadPendingClip(caption) {
+      const form = new FormData();
+      form.append(
+        "video",
+        new Blob(["test clip bytes"], { type: "video/mp4" }),
+        `${randomUUID()}.mp4`,
+      );
+      form.append("caption", caption);
+      return fetch(`${baseUrl}/api/videos`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${uploaderToken}` },
+        body: form,
+      });
+    }
+
+    const firstUpload = await uploadPendingClip("Needs admin review");
+    assert.equal(firstUpload.status, 202);
+    const firstVideo = await firstUpload.json();
+    assert.equal(firstVideo.moderationStatus, "pending_review");
+    assert.match(firstVideo.message, /awaiting admin review/);
+    const firstFile = await database.query(
+      "SELECT file_name FROM videos WHERE id = $1",
+      [firstVideo.id],
+    );
+    storedFiles.push(firstFile.rows[0].file_name);
+
+    const feed = await fetch(`${baseUrl}/api/videos`, {
+      headers: { authorization: `Bearer ${uploaderToken}` },
+    });
+    assert.equal(
+      (await feed.json()).videos.some((video) => video.id === firstVideo.id),
+      false,
+    );
+    const privateStream = await fetch(
+      `${baseUrl}/api/videos/${firstVideo.id}/stream`,
+      { headers: { authorization: `Bearer ${viewerToken}` } },
+    );
+    assert.equal(privateStream.status, 404);
+
+    const nonAdminQueue = await fetch(`${baseUrl}/api/admin/moderation/videos`, {
+      headers: { authorization: `Bearer ${uploaderToken}` },
+    });
+    assert.equal(nonAdminQueue.status, 403);
+
+    const adminHeaders = { authorization: `Bearer ${adminToken}` };
+    const queueResponse = await fetch(`${baseUrl}/api/admin/moderation/videos`, {
+      headers: adminHeaders,
+    });
+    assert.equal(queueResponse.status, 200);
+    const queue = await queueResponse.json();
+    const queuedVideo = queue.videos.find((video) => video.id === firstVideo.id);
+    assert.ok(queuedVideo);
+    assert.equal(queuedVideo.reason, "analysis_unavailable");
+
+    const preview = await fetch(`${baseUrl}${queuedVideo.streamPath}`, {
+      headers: adminHeaders,
+    });
+    assert.equal(preview.status, 200);
+    assert.equal(await preview.text(), "test clip bytes");
+
+    const approval = await fetch(
+      `${baseUrl}/api/admin/moderation/videos/${firstVideo.id}`,
+      {
+        method: "POST",
+        headers: { ...adminHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ decision: "approve" }),
+      },
+    );
+    assert.equal(approval.status, 200);
+    assert.equal((await approval.json()).moderationStatus, "approved");
+
+    const publishedFeed = await fetch(`${baseUrl}/api/videos`, {
+      headers: { authorization: `Bearer ${uploaderToken}` },
+    });
+    assert.equal(
+      (await publishedFeed.json()).videos.some((video) => video.id === firstVideo.id),
+      true,
+    );
+
+    const secondUpload = await uploadPendingClip("Reject this one");
+    assert.equal(secondUpload.status, 202);
+    const secondVideo = await secondUpload.json();
+    const secondFile = await database.query(
+      "SELECT file_name FROM videos WHERE id = $1",
+      [secondVideo.id],
+    );
+    storedFiles.push(secondFile.rows[0].file_name);
+    const rejection = await fetch(
+      `${baseUrl}/api/admin/moderation/videos/${secondVideo.id}`,
+      {
+        method: "POST",
+        headers: { ...adminHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ decision: "reject" }),
+      },
+    );
+    assert.equal(rejection.status, 200);
+    assert.equal((await rejection.json()).moderationStatus, "rejected");
+    storedFiles.pop();
+
+    const deletePublishedVideo = await fetch(
+      `${baseUrl}/api/videos/${firstVideo.id}`,
+      { method: "DELETE", headers: { authorization: `Bearer ${uploaderToken}` } },
+    );
+    assert.equal(deletePublishedVideo.status, 204);
+    storedFiles.pop();
+  } finally {
+    for (const fileName of storedFiles) {
+      await removeVideo(fileName);
+    }
+    await database.query("DELETE FROM app_users WHERE email = ANY($1::text[])", [emails]);
+  }
+});
+
 test("wrestlers can discover, follow, and unfollow other profiles", async () => {
   const viewerEmail = `ci-${randomUUID()}@example.com`;
   const wrestlerEmail = `ci-${randomUUID()}@example.com`;
@@ -279,4 +519,18 @@ test("rejects malformed registration credentials", async () => {
     body: JSON.stringify({ email: "not-an-email", password: "short" }),
   });
   assert.equal(response.status, 400);
+});
+
+test("video moderation accepts only explicit JSON classifications", () => {
+  assert.equal(parseVideoClassification('{"classification":"related"}'), "related");
+  assert.equal(
+    parseVideoClassification('{"classification":"unrelated"}'),
+    "unrelated",
+  );
+  assert.equal(
+    parseVideoClassification('{"classification":"uncertain"}'),
+    "uncertain",
+  );
+  assert.throws(() => parseVideoClassification('{"classification":"maybe"}'));
+  assert.throws(() => parseVideoClassification("not json"));
 });
