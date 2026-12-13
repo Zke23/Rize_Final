@@ -30,7 +30,7 @@ jobs:
     env:
       DATABASE_URL: postgresql://matroom:matroom@localhost:5432/matroom
       VIDEO_STORAGE_DRIVER: local
-      VIDEO_STORAGE_DIR: ${{ runner.temp }}/matroom-videos
+      VIDEO_STORAGE_DIR: /tmp/matroom-videos
     steps:
       - name: Check out source
         uses: actions/checkout@v4
