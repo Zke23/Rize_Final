@@ -4,6 +4,7 @@ import cors from "cors";
 import express from "express";
 import type { ErrorRequestHandler } from "express";
 import multer from "multer";
+import type { PoolClient } from "pg";
 import {
   loginAccount,
   parseCredentials,
@@ -54,6 +55,23 @@ interface Profile {
   weightClass: string;
   school: string;
   seasonRecord: string;
+}
+
+interface BadgeCountRow {
+  badgeCount: number;
+}
+
+interface FollowCounts {
+  followerCount: number;
+  followingCount: number;
+}
+
+interface WrestlerSummary extends FollowCounts {
+  userId: string;
+  school: string;
+  weightClass: string;
+  seasonRecord: string;
+  isFollowing: boolean;
 }
 
 interface VideoRow {
@@ -111,6 +129,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function parseVideoId(value: unknown): string | null {
+  return typeof value === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+    ? value
+    : null;
+}
+
+function parseWrestlerId(value: unknown): string | null {
   return typeof value === "string" &&
     /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
     ? value
@@ -198,6 +223,69 @@ function isUniqueViolation(error: unknown): boolean {
   );
 }
 
+async function awardCurrentKingOfHillLeader(client?: PoolClient): Promise<void> {
+  const connection = client ?? database;
+  await connection.query(`
+    INSERT INTO king_of_hill_badge_awards (source_video_id, user_id)
+    SELECT leader.id, leader.user_id
+    FROM (
+      SELECT
+        videos.id,
+        videos.user_id
+      FROM videos
+      JOIN video_nominations ON video_nominations.video_id = videos.id
+      GROUP BY videos.id, videos.user_id, videos.created_at
+      ORDER BY COUNT(video_nominations.user_id) DESC, videos.created_at DESC, videos.id DESC
+      LIMIT 1
+    ) AS leader
+    ON CONFLICT (source_video_id) DO NOTHING
+  `);
+}
+
+async function getKingOfHillBadgeCount(userId: string): Promise<number> {
+  const result = await database.query<BadgeCountRow>(
+    `SELECT COUNT(*)::int AS "badgeCount"
+     FROM king_of_hill_badge_awards
+     WHERE user_id = $1`,
+    [userId],
+  );
+  return result.rows[0].badgeCount;
+}
+
+async function getFollowCounts(userId: string): Promise<FollowCounts> {
+  const result = await database.query<FollowCounts>(
+    `SELECT
+       (SELECT COUNT(*)::int FROM wrestler_follows WHERE followed_id = $1) AS "followerCount",
+       (SELECT COUNT(*)::int FROM wrestler_follows WHERE follower_id = $1) AS "followingCount"`,
+    [userId],
+  );
+  return result.rows[0];
+}
+
+async function getWrestlerSummary(
+  wrestlerId: string,
+  viewerId: string,
+): Promise<WrestlerSummary | null> {
+  const result = await database.query<WrestlerSummary>(
+    `SELECT
+       profiles.user_id AS "userId",
+       profiles.school,
+       profiles.weight_class AS "weightClass",
+       profiles.season_record AS "seasonRecord",
+       (SELECT COUNT(*)::int FROM wrestler_follows WHERE followed_id = profiles.user_id) AS "followerCount",
+       (SELECT COUNT(*)::int FROM wrestler_follows WHERE follower_id = profiles.user_id) AS "followingCount",
+       EXISTS (
+         SELECT 1
+         FROM wrestler_follows
+         WHERE follower_id = $2 AND followed_id = profiles.user_id
+       ) AS "isFollowing"
+     FROM wrestler_profiles AS profiles
+     WHERE profiles.user_id = $1`,
+    [wrestlerId, viewerId],
+  );
+  return result.rows[0] ?? null;
+}
+
 app.post("/api/auth/register", async (request, response, next) => {
   const credentials = parseCredentials(request.body);
   if (!credentials) {
@@ -253,6 +341,7 @@ app.post("/api/auth/logout", requireAuthentication, async (_request, response, n
 app.get("/api/profile", requireAuthentication, async (_request, response, next) => {
   try {
     const userId: string = response.locals.userId;
+    await awardCurrentKingOfHillLeader();
     const result = await database.query<Profile>(
       `SELECT
          weight_class AS "weightClass",
@@ -262,7 +351,13 @@ app.get("/api/profile", requireAuthentication, async (_request, response, next) 
        WHERE user_id = $1`,
       [userId],
     );
-    response.json({ profile: result.rows[0] ?? null });
+    const kingOfHillBadgeCount = await getKingOfHillBadgeCount(userId);
+    const followCounts = await getFollowCounts(userId);
+    response.json({
+      profile: result.rows[0] ?? null,
+      kingOfHillBadgeCount,
+      ...followCounts,
+    });
   } catch (error) {
     next(error);
   }
@@ -312,11 +407,123 @@ app.put("/api/profile", requireAuthentication, async (request, response, next) =
          season_record AS "seasonRecord"`,
       [userId, profile.weightClass, profile.school, profile.seasonRecord],
     );
-    response.json({ profile: result.rows[0] });
+    const kingOfHillBadgeCount = await getKingOfHillBadgeCount(userId);
+    const followCounts = await getFollowCounts(userId);
+    response.json({ profile: result.rows[0], kingOfHillBadgeCount, ...followCounts });
   } catch (error) {
     next(error);
   }
 });
+
+app.get("/api/wrestlers", requireAuthentication, async (request, response, next) => {
+  const search = request.query.search ?? "";
+  if (typeof search !== "string" || search.length > 100) {
+    response.status(400).json({ error: "Wrestler search must be 100 characters or fewer." });
+    return;
+  }
+
+  try {
+    const viewerId: string = response.locals.userId;
+    const result = await database.query<WrestlerSummary>(
+      `SELECT
+         profiles.user_id AS "userId",
+         profiles.school,
+         profiles.weight_class AS "weightClass",
+         profiles.season_record AS "seasonRecord",
+         (SELECT COUNT(*)::int FROM wrestler_follows WHERE followed_id = profiles.user_id) AS "followerCount",
+         (SELECT COUNT(*)::int FROM wrestler_follows WHERE follower_id = profiles.user_id) AS "followingCount",
+         EXISTS (
+           SELECT 1
+           FROM wrestler_follows
+           WHERE follower_id = $1 AND followed_id = profiles.user_id
+         ) AS "isFollowing"
+       FROM wrestler_profiles AS profiles
+       WHERE profiles.user_id <> $1
+         AND (
+           $2 = ''
+           OR profiles.school ILIKE '%' || $2 || '%'
+           OR profiles.weight_class ILIKE '%' || $2 || '%'
+         )
+       ORDER BY LOWER(profiles.school), LOWER(profiles.weight_class), profiles.user_id
+       LIMIT 100`,
+      [viewerId, search.trim()],
+    );
+    response.json({ wrestlers: result.rows });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/wrestlers/:id/follow", requireAuthentication, async (request, response, next) => {
+  const wrestlerId = parseWrestlerId(request.params.id);
+  if (!wrestlerId) {
+    response.status(404).json({ error: "Wrestler not found." });
+    return;
+  }
+
+  try {
+    const viewerId: string = response.locals.userId;
+    if (wrestlerId === viewerId) {
+      response.status(400).json({ error: "You cannot follow yourself." });
+      return;
+    }
+
+    await database.query(
+      `INSERT INTO wrestler_follows (follower_id, followed_id)
+       SELECT $1, user_id
+       FROM wrestler_profiles
+       WHERE user_id = $2
+       ON CONFLICT (follower_id, followed_id) DO NOTHING`,
+      [viewerId, wrestlerId],
+    );
+    const wrestler = await getWrestlerSummary(wrestlerId, viewerId);
+    if (!wrestler) {
+      response.status(404).json({ error: "Wrestler not found." });
+      return;
+    }
+    response.json({ wrestler });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.delete(
+  "/api/wrestlers/:id/follow",
+  requireAuthentication,
+  async (request, response, next) => {
+    const wrestlerId = parseWrestlerId(request.params.id);
+    if (!wrestlerId) {
+      response.status(404).json({ error: "Wrestler not found." });
+      return;
+    }
+
+    try {
+      const viewerId: string = response.locals.userId;
+      if (wrestlerId === viewerId) {
+        response.status(400).json({ error: "You cannot unfollow yourself." });
+        return;
+      }
+
+      const existingWrestler = await getWrestlerSummary(wrestlerId, viewerId);
+      if (!existingWrestler) {
+        response.status(404).json({ error: "Wrestler not found." });
+        return;
+      }
+      await database.query(
+        "DELETE FROM wrestler_follows WHERE follower_id = $1 AND followed_id = $2",
+        [viewerId, wrestlerId],
+      );
+      const wrestler = await getWrestlerSummary(wrestlerId, viewerId);
+      if (!wrestler) {
+        response.status(404).json({ error: "Wrestler not found." });
+        return;
+      }
+      response.json({ wrestler });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
 
 app.get("/api/videos", requireAuthentication, async (request, response, next) => {
   const offsetText = request.query.offset;
@@ -352,6 +559,7 @@ app.get("/api/videos", requireAuthentication, async (request, response, next) =>
 
 app.get("/api/videos/king-of-the-hill", requireAuthentication, async (_request, response, next) => {
   try {
+    await awardCurrentKingOfHillLeader();
     const result = await database.query<KingOfHillVideoRow>(
       `SELECT
          videos.id,
@@ -413,6 +621,7 @@ app.put("/api/videos/:id/nomination", requireAuthentication, async (request, res
       return;
     }
 
+    await awardCurrentKingOfHillLeader();
     const stats = await getVideoSocialStats(videoId, userId);
     if (!stats) {
       response.status(404).json({ error: "Video not found." });
@@ -605,6 +814,7 @@ app.delete("/api/videos/:id", requireAuthentication, async (request, response, n
       return;
     }
 
+    await awardCurrentKingOfHillLeader(client);
     await removeVideo(video.fileName);
     await client.query("COMMIT");
     response.status(204).end();

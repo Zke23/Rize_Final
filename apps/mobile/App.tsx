@@ -18,12 +18,29 @@ import VideoFeedScreen from "./VideoFeedScreen";
 const sessionStorageKey = "matroom.session";
 
 type AuthMode = "register" | "login";
-type MainTab = "feed" | "messages" | "profile";
+type MainTab = "feed" | "community" | "messages" | "profile";
 
 interface Profile {
   weightClass: string;
   school: string;
   seasonRecord: string;
+}
+
+interface ProfileResponse {
+  profile: Profile | null;
+  kingOfHillBadgeCount: number;
+  followerCount: number;
+  followingCount: number;
+}
+
+interface WrestlerSummary {
+  userId: string;
+  school: string;
+  weightClass: string;
+  seasonRecord: string;
+  followerCount: number;
+  followingCount: number;
+  isFollowing: boolean;
 }
 
 interface SessionResponse {
@@ -48,14 +65,31 @@ function parseSession(value: unknown): SessionResponse {
   return { token: value.token, email: value.email };
 }
 
-function parseProfile(value: unknown): Profile | null {
+function parseProfile(value: unknown): ProfileResponse {
   if (!isRecord(value) || !("profile" in value)) {
     throw new Error("The API returned an invalid profile response.");
   }
 
+  const kingOfHillBadgeCount = value.kingOfHillBadgeCount;
+  const followerCount = value.followerCount;
+  const followingCount = value.followingCount;
+  if (
+    typeof kingOfHillBadgeCount !== "number" ||
+    !Number.isSafeInteger(kingOfHillBadgeCount) ||
+    kingOfHillBadgeCount < 0 ||
+    typeof followerCount !== "number" ||
+    !Number.isSafeInteger(followerCount) ||
+    followerCount < 0 ||
+    typeof followingCount !== "number" ||
+    !Number.isSafeInteger(followingCount) ||
+    followingCount < 0
+  ) {
+    throw new Error("The API returned invalid profile counts.");
+  }
+
   const profile = value.profile;
   if (profile === null) {
-    return null;
+    return { profile: null, kingOfHillBadgeCount, followerCount, followingCount };
   }
   if (
     !isRecord(profile) ||
@@ -66,10 +100,57 @@ function parseProfile(value: unknown): Profile | null {
     throw new Error("The API returned an invalid profile.");
   }
   return {
-    weightClass: profile.weightClass,
-    school: profile.school,
-    seasonRecord: profile.seasonRecord,
+    profile: {
+      weightClass: profile.weightClass,
+      school: profile.school,
+      seasonRecord: profile.seasonRecord,
+    },
+    kingOfHillBadgeCount,
+    followerCount,
+    followingCount,
   };
+}
+
+function parseWrestlerSummary(value: unknown): WrestlerSummary {
+  if (
+    !isRecord(value) ||
+    typeof value.userId !== "string" ||
+    typeof value.school !== "string" ||
+    typeof value.weightClass !== "string" ||
+    typeof value.seasonRecord !== "string" ||
+    typeof value.followerCount !== "number" ||
+    !Number.isSafeInteger(value.followerCount) ||
+    value.followerCount < 0 ||
+    typeof value.followingCount !== "number" ||
+    !Number.isSafeInteger(value.followingCount) ||
+    value.followingCount < 0 ||
+    typeof value.isFollowing !== "boolean"
+  ) {
+    throw new Error("The API returned an invalid wrestler.");
+  }
+  return {
+    userId: value.userId,
+    school: value.school,
+    weightClass: value.weightClass,
+    seasonRecord: value.seasonRecord,
+    followerCount: value.followerCount,
+    followingCount: value.followingCount,
+    isFollowing: value.isFollowing,
+  };
+}
+
+function parseWrestlers(value: unknown): WrestlerSummary[] {
+  if (!isRecord(value) || !Array.isArray(value.wrestlers)) {
+    throw new Error("The API returned an invalid wrestler list.");
+  }
+  return value.wrestlers.map(parseWrestlerSummary);
+}
+
+function parseWrestlerFollowResponse(value: unknown): WrestlerSummary {
+  if (!isRecord(value) || !("wrestler" in value)) {
+    throw new Error("The API returned an invalid follow response.");
+  }
+  return parseWrestlerSummary(value.wrestler);
 }
 
 function parseProfileVideos(value: unknown): ProfileVideo[] {
@@ -106,6 +187,9 @@ export default function App() {
     school: "",
     seasonRecord: "",
   });
+  const [kingOfHillBadgeCount, setKingOfHillBadgeCount] = useState(0);
+  const [followerCount, setFollowerCount] = useState(0);
+  const [followingCount, setFollowingCount] = useState(0);
   const [hasProfile, setHasProfile] = useState(false);
   const [profileReady, setProfileReady] = useState(false);
   const [isStarting, setIsStarting] = useState(true);
@@ -116,13 +200,16 @@ export default function App() {
   const loadProfile = useCallback(async (token: string): Promise<void> => {
     setError("");
     try {
-      const savedProfile = parseProfile(
+      const profileResponse = parseProfile(
         await apiRequest("/api/profile", { token }),
       );
       setProfile(
-        savedProfile ?? { weightClass: "", school: "", seasonRecord: "" },
+        profileResponse.profile ?? { weightClass: "", school: "", seasonRecord: "" },
       );
-      setHasProfile(savedProfile !== null);
+      setKingOfHillBadgeCount(profileResponse.kingOfHillBadgeCount);
+      setFollowerCount(profileResponse.followerCount);
+      setFollowingCount(profileResponse.followingCount);
+      setHasProfile(profileResponse.profile !== null);
       setProfileReady(true);
     } catch (loadError) {
       if (loadError instanceof ApiError && loadError.status === 401) {
@@ -164,6 +251,18 @@ export default function App() {
       active = false;
     };
   }, [loadProfile]);
+
+  useEffect(() => {
+    if (sessionToken && activeTab === "profile") {
+      void loadProfile(sessionToken);
+    }
+  }, [activeTab, loadProfile, sessionToken]);
+
+  useEffect(() => {
+    if (sessionToken && activeTab === "profile") {
+      void loadProfile(sessionToken);
+    }
+  }, [activeTab, loadProfile, sessionToken]);
 
   async function submitAuthentication(): Promise<void> {
     setError("");
@@ -209,10 +308,13 @@ export default function App() {
           body: profile,
         }),
       );
-      if (!savedProfile) {
+      if (!savedProfile.profile) {
         throw new Error("The API did not return the saved profile.");
       }
-      setProfile(savedProfile);
+      setProfile(savedProfile.profile);
+      setKingOfHillBadgeCount(savedProfile.kingOfHillBadgeCount);
+      setFollowerCount(savedProfile.followerCount);
+      setFollowingCount(savedProfile.followingCount);
       setHasProfile(true);
       setNotice("Profile saved.");
     } catch (saveError) {
@@ -239,6 +341,9 @@ export default function App() {
       setProfileReady(false);
       setHasProfile(false);
       setProfile({ weightClass: "", school: "", seasonRecord: "" });
+      setKingOfHillBadgeCount(0);
+      setFollowerCount(0);
+      setFollowingCount(0);
       setAuthMode("login");
       setActiveTab("feed");
     } catch (signOutError) {
@@ -288,12 +393,17 @@ export default function App() {
           <View style={styles.dashboardContent}>
             {activeTab === "feed" ? (
               <VideoFeedScreen token={sessionToken} />
+            ) : activeTab === "community" ? (
+              <CommunityScreen token={sessionToken} />
             ) : activeTab === "messages" ? (
               <MessagesScreen />
             ) : (
               <ProfileScreen
                 token={sessionToken}
                 profile={profile}
+                kingOfHillBadgeCount={kingOfHillBadgeCount}
+                followerCount={followerCount}
+                followingCount={followingCount}
                 hasProfile={hasProfile}
                 isBusy={isBusy}
                 error={error}
@@ -396,6 +506,9 @@ function BrandHeader() {
 interface ProfileScreenProps {
   token: string;
   profile: Profile;
+  kingOfHillBadgeCount: number;
+  followerCount: number;
+  followingCount: number;
   hasProfile: boolean;
   isBusy: boolean;
   error: string;
@@ -408,6 +521,9 @@ interface ProfileScreenProps {
 function ProfileScreen({
   token,
   profile,
+  kingOfHillBadgeCount,
+  followerCount,
+  followingCount,
   hasProfile,
   isBusy,
   error,
@@ -481,6 +597,38 @@ function ProfileScreen({
         <Text style={styles.description}>
           Add your school, weight class, and season record.
         </Text>
+        <View
+          accessibilityLabel={`King of the Hill badges: ${kingOfHillBadgeCount}`}
+          style={styles.achievementCard}
+        >
+          <View style={styles.achievementMedal}>
+            <Text style={styles.achievementMedalText}>K</Text>
+          </View>
+          <View style={styles.achievementDetails}>
+            <Text style={styles.achievementTitle}>King of the Hill</Text>
+            <Text style={styles.achievementDescription}>
+              {kingOfHillBadgeCount === 0
+                ? "Earn your first badge by reaching the top spot."
+                : `${kingOfHillBadgeCount} ${kingOfHillBadgeCount === 1 ? "badge" : "badges"} earned`}
+            </Text>
+          </View>
+          {kingOfHillBadgeCount > 0 ? (
+            <View style={styles.achievementCount}>
+              <Text style={styles.achievementCountText}>×{kingOfHillBadgeCount}</Text>
+            </View>
+          ) : null}
+        </View>
+        <View
+          accessibilityLabel={`${followerCount} followers, following ${followingCount} wrestlers`}
+          style={styles.profileFollowCounts}
+        >
+          <Text style={styles.profileFollowCount}>
+            <Text style={styles.profileFollowNumber}>{followerCount}</Text> followers
+          </Text>
+          <Text style={styles.profileFollowCount}>
+            Following <Text style={styles.profileFollowNumber}>{followingCount}</Text>
+          </Text>
+        </View>
         <FormField
           label="Weight class"
           value={profile.weightClass}
@@ -569,6 +717,146 @@ function ProfileScreen({
   );
 }
 
+function CommunityScreen({ token }: { token: string }) {
+  const [search, setSearch] = useState("");
+  const [wrestlers, setWrestlers] = useState<WrestlerSummary[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [updatingWrestlerId, setUpdatingWrestlerId] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const timeout = setTimeout(() => {
+      const loadWrestlers = async (): Promise<void> => {
+        setIsLoading(true);
+        setError("");
+        try {
+          const query = encodeURIComponent(search.trim());
+          const result = await apiRequest(`/api/wrestlers?search=${query}`, { token });
+          if (active) {
+            setWrestlers(parseWrestlers(result));
+          }
+        } catch (loadError) {
+          if (active) {
+            setError(errorMessage(loadError));
+          }
+        } finally {
+          if (active) {
+            setIsLoading(false);
+          }
+        }
+      };
+      void loadWrestlers();
+    }, 250);
+
+    return () => {
+      active = false;
+      clearTimeout(timeout);
+    };
+  }, [search, token]);
+
+  async function toggleFollow(wrestler: WrestlerSummary): Promise<void> {
+    setError("");
+    setUpdatingWrestlerId(wrestler.userId);
+    try {
+      const result = await apiRequest(
+        `/api/wrestlers/${encodeURIComponent(wrestler.userId)}/follow`,
+        {
+          token,
+          method: wrestler.isFollowing ? "DELETE" : "POST",
+        },
+      );
+      const updatedWrestler = parseWrestlerFollowResponse(result);
+      setWrestlers((currentWrestlers) =>
+        currentWrestlers.map((currentWrestler) =>
+          currentWrestler.userId === updatedWrestler.userId
+            ? updatedWrestler
+            : currentWrestler,
+        ),
+      );
+    } catch (followError) {
+      setError(errorMessage(followError));
+    } finally {
+      setUpdatingWrestlerId(null);
+    }
+  }
+
+  return (
+    <ScrollView
+      contentContainerStyle={styles.communityContent}
+      keyboardShouldPersistTaps="handled"
+    >
+      <View style={styles.communityHeader}>
+        <Text style={styles.eyebrow}>MATROOM COMMUNITY</Text>
+        <Text style={styles.title}>Find wrestlers</Text>
+        <Text style={styles.description}>
+          Follow wrestlers by school or weight class and stay connected.
+        </Text>
+        <TextInput
+          accessibilityLabel="Search wrestlers by school or weight class"
+          style={styles.input}
+          value={search}
+          placeholder="Search school or weight class"
+          placeholderTextColor="#71777b"
+          onChangeText={setSearch}
+          maxLength={100}
+          autoCapitalize="none"
+          autoCorrect={false}
+          returnKeyType="search"
+        />
+      </View>
+      {error ? <Text style={styles.error}>{error}</Text> : null}
+      {isLoading && wrestlers.length === 0 ? (
+        <ActivityIndicator color="#f3a64a" />
+      ) : wrestlers.length === 0 ? (
+        <Text style={styles.description}>
+          No wrestler profiles found. Try another school or weight class.
+        </Text>
+      ) : (
+        <View style={styles.communityList}>
+          {wrestlers.map((wrestler) => (
+            <View key={wrestler.userId} style={styles.communityWrestlerCard}>
+              <View style={styles.communityWrestlerDetails}>
+                <Text style={styles.communityWrestlerSchool}>{wrestler.school}</Text>
+                <Text style={styles.communityWrestlerMeta}>
+                  {wrestler.weightClass} · {wrestler.seasonRecord}
+                </Text>
+                <Text style={styles.communityWrestlerCounts}>
+                  {wrestler.followerCount} followers · following {wrestler.followingCount}
+                </Text>
+              </View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`${wrestler.isFollowing ? "Unfollow" : "Follow"} ${wrestler.school}`}
+                disabled={updatingWrestlerId !== null}
+                onPress={() => void toggleFollow(wrestler)}
+                style={[
+                  styles.followButton,
+                  wrestler.isFollowing && styles.followingButton,
+                  updatingWrestlerId !== null && styles.disabledButton,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.followButtonText,
+                    wrestler.isFollowing && styles.followingButtonText,
+                  ]}
+                >
+                  {updatingWrestlerId === wrestler.userId
+                    ? "..."
+                    : wrestler.isFollowing
+                      ? "Following"
+                      : "Follow"}
+                </Text>
+              </Pressable>
+            </View>
+          ))}
+        </View>
+      )}
+    </ScrollView>
+  );
+}
+
 function MessagesScreen() {
   return (
     <View style={styles.messagesScreen}>
@@ -589,6 +877,7 @@ interface BottomNavigationProps {
 function BottomNavigation({ activeTab, onChange }: BottomNavigationProps) {
   const tabs: { id: MainTab; label: string }[] = [
     { id: "feed", label: "Feed" },
+    { id: "community", label: "Community" },
     { id: "messages", label: "Messages" },
     { id: "profile", label: "Profile" },
   ];
@@ -698,6 +987,84 @@ const styles = StyleSheet.create({
     paddingBottom: 28,
     gap: 16,
   },
+  communityContent: {
+    flexGrow: 1,
+    padding: 20,
+    paddingBottom: 28,
+    gap: 16,
+  },
+  communityHeader: {
+    width: "100%",
+    maxWidth: 520,
+    alignSelf: "center",
+    gap: 14,
+  },
+  communityList: {
+    width: "100%",
+    maxWidth: 520,
+    alignSelf: "center",
+    gap: 12,
+  },
+  communityWrestlerCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: "#303438",
+    backgroundColor: "#191c1f",
+    padding: 16,
+    gap: 12,
+  },
+  communityWrestlerDetails: {
+    flex: 1,
+    gap: 5,
+  },
+  communityWrestlerSchool: {
+    color: "#f4f4f1",
+    fontSize: 17,
+    fontWeight: "800",
+  },
+  communityWrestlerMeta: {
+    color: "#b1b5b8",
+    fontSize: 14,
+  },
+  communityWrestlerCounts: {
+    color: "#8e9397",
+    fontSize: 12,
+  },
+  followButton: {
+    minHeight: 40,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: 10,
+    backgroundColor: "#f3a64a",
+    paddingHorizontal: 13,
+  },
+  followingButton: {
+    borderWidth: 1,
+    borderColor: "#555b60",
+    backgroundColor: "#25292d",
+  },
+  followButtonText: {
+    color: "#191c1f",
+    fontSize: 13,
+    fontWeight: "800",
+  },
+  followingButtonText: {
+    color: "#f4f4f1",
+  },
+  profileFollowCounts: {
+    flexDirection: "row",
+    gap: 20,
+  },
+  profileFollowCount: {
+    color: "#b1b5b8",
+    fontSize: 14,
+  },
+  profileFollowNumber: {
+    color: "#f4f4f1",
+    fontWeight: "800",
+  },
   messagesScreen: {
     flex: 1,
     justifyContent: "center",
@@ -750,6 +1117,55 @@ const styles = StyleSheet.create({
     backgroundColor: "#191c1f",
     padding: 24,
     gap: 16,
+  },
+  achievementCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: "#70532e",
+    backgroundColor: "#211d17",
+    padding: 14,
+    gap: 12,
+  },
+  achievementMedal: {
+    width: 42,
+    height: 42,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: 21,
+    borderWidth: 2,
+    borderColor: "#f3a64a",
+    backgroundColor: "#342719",
+  },
+  achievementMedalText: {
+    color: "#f3a64a",
+    fontSize: 18,
+    fontWeight: "900",
+  },
+  achievementDetails: {
+    flex: 1,
+    gap: 4,
+  },
+  achievementTitle: {
+    color: "#f4f4f1",
+    fontSize: 15,
+    fontWeight: "800",
+  },
+  achievementDescription: {
+    color: "#b1b5b8",
+    fontSize: 13,
+  },
+  achievementCount: {
+    borderRadius: 12,
+    backgroundColor: "#f3a64a",
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  achievementCountText: {
+    color: "#191c1f",
+    fontSize: 14,
+    fontWeight: "900",
   },
   eyebrow: {
     color: "#f3a64a",
