@@ -4,7 +4,15 @@ Matroom is a wrestling-focused social app with an Expo/React Native client, an E
 
 ## Project status
 
-Matroom is an active local-development prototype. The main account, video, and social flows are implemented; messaging and production hosting are not.
+Matroom is an active prototype with a public web showcase and API deployed to Google Cloud Run. GitHub Actions runs automated checks on pushes and pull requests, then deploys both services from `main`. Messaging remains a placeholder; see [Current limitations](#current-limitations).
+
+### Project links
+
+- Web showcase: <https://matroom-web-lfzccft6va-uc.a.run.app>
+- API health: <https://matroom-api-lfzccft6va-uc.a.run.app/api/health>
+- Confluence space: <https://nsdq1162.atlassian.net/wiki/spaces/WA/overview>
+- Confluence progress log: <https://nsdq1162.atlassian.net/wiki/spaces/WA/pages/1900549/Progress+Log>
+- Jira backlog: <https://nsdq1162.atlassian.net/jira/software/projects/WA/boards/2/backlog>
 
 ### Implemented
 
@@ -28,7 +36,7 @@ Matroom is an active local-development prototype. The main account, video, and s
 - King of the Hill sample cards are demo data, not playable clips.
 - Shared captions and video IDs are not deep links.
 - Sign-in has no email verification or password recovery.
-- Cloud Run still requires production PostgreSQL configuration and a Cloud Storage bucket with access granted to the service account. Redis is optional in production; the current app does not use it for application data.
+- The live Cloud Run deployment uses Cloud SQL and Google Cloud Storage, but remains a prototype. The Cloud SQL instance is small and single-zone; monitor cloud costs and complete production hardening before broader use. Redis is optional in production; the current app does not use it for application data.
 
 ## Technology
 
@@ -36,6 +44,7 @@ Matroom is an active local-development prototype. The main account, video, and s
 - API: Node.js 22+, Express, TypeScript
 - Data: PostgreSQL and Redis
 - Local infrastructure: Docker Compose
+- Cloud hosting: Google Cloud Run, Cloud SQL, and Google Cloud Storage
 
 ## Setup
 
@@ -88,7 +97,7 @@ npm exec --workspace @matroom/mobile -- expo export --platform web
 gcloud run deploy matroom-web --source apps/mobile --project rize-final --region us-central1 --allow-unauthenticated --port 8080
 ```
 
-The web service serves the app at its root URL. The local `.env` file is excluded from the Cloud Build source upload; the API URL is embedded in the exported web bundle. Web sessions use browser `localStorage` because Expo SecureStore is native-only, so use demo accounts rather than sensitive production accounts. The GitHub Actions workflow also builds and deploys this web service on successful pushes to `main`.
+The web service serves the app at its root URL. The local `.env` file is excluded from the Cloud Build source upload; the API URL is embedded in the exported web bundle. Web sessions use browser `localStorage` because Expo SecureStore is native-only, so use demo accounts rather than sensitive production accounts. GitHub Actions builds and deploys this web service on successful pushes to `main`.
 
 ## Features and data
 
@@ -146,7 +155,7 @@ The repository's GitHub Actions variables and GCP identity are configured as fol
 
 The WIF provider condition is restricted to `Zke23/Rize_Final` on `refs/heads/main`. The deployer service account has the Cloud Run, Cloud Build, Artifact Registry, and Service Usage roles required by the workflow, plus permission to act as the runtime service account. The runtime account has access to the database secret and video bucket. A successful `main` workflow run publishes both URLs in its summary.
 
-The Cloud Run API is <https://matroom-api-lfzccft6va-uc.a.run.app>; its `/api/health` endpoint reports PostgreSQL as healthy. The public web showcase is <https://matroom-web-821238939914.us-central1.run.app>. The API and web service each have separate URLs; the API root is not the app UI. The web service is manually deployed now; the updated workflow will automate its deployment after this workflow change reaches `main`.
+The Cloud Run API is <https://matroom-api-lfzccft6va-uc.a.run.app>; its `/api/health` endpoint reports PostgreSQL as healthy. The public web showcase is <https://matroom-web-lfzccft6va-uc.a.run.app>. The API and web service have separate URLs; the API root is not the app UI. GitHub Actions deploys both services to Cloud Run from `main` and smoke-tests their public endpoints.
 
 ### Configure video moderation and admin review
 
