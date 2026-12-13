@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { unlink } from "node:fs/promises";
 import cors from "cors";
 import express from "express";
-import type { ErrorRequestHandler } from "express";
+import type { ErrorRequestHandler, RequestHandler } from "express";
 import multer from "multer";
 import type { PoolClient } from "pg";
 import {
@@ -15,11 +15,13 @@ import { config } from "./config";
 import { cache, database } from "./services";
 import {
   createVideoReadStream,
+  getVideoStorageUri,
   getVideoSize,
   persistVideo,
   removeVideo,
   type VideoByteRange,
 } from "./video-storage";
+import { analyzeVideo } from "./video-moderation";
 
 export const app = express();
 
@@ -60,6 +62,8 @@ interface Profile {
 interface BadgeCountRow {
   badgeCount: number;
 }
+
+type DatabaseConnection = typeof database | PoolClient;
 
 interface FollowCounts {
   followerCount: number;
@@ -117,6 +121,36 @@ interface KingOfHillVideoRow {
   nominationCount: number;
 }
 
+interface RankedVideo {
+  id: string;
+  userId: string;
+  caption: string;
+  nominationCount: number;
+}
+
+type NotificationType = "daily_top_three" | "king_of_hill";
+
+interface NotificationRow {
+  id: string;
+  type: NotificationType;
+  videoId: string;
+  videoCaption: string;
+  createdAt: Date;
+  readAt: Date | null;
+}
+
+interface AdminModerationVideoRow {
+  id: string;
+  caption: string;
+  reason: string | null;
+  createdAt: Date;
+  uploaderEmail: string;
+}
+
+interface UnreadNotificationCountRow {
+  unreadCount: number;
+}
+
 interface VideoCommentRow {
   id: string;
   text: string;
@@ -142,11 +176,28 @@ function parseWrestlerId(value: unknown): string | null {
     : null;
 }
 
+const requireAdministrator: RequestHandler = async (_request, response, next) => {
+  try {
+    const result = await database.query<{ isAdmin: boolean }>(
+      "SELECT is_admin AS \"isAdmin\" FROM app_users WHERE id = $1",
+      [response.locals.userId],
+    );
+    if (!result.rows[0]?.isAdmin) {
+      response.status(403).json({ error: "Platform administrator access required." });
+      return;
+    }
+    next();
+  } catch (error) {
+    next(error);
+  }
+};
+
 async function getVideoSocialStats(
   videoId: string,
   userId: string,
+  connection: DatabaseConnection = database,
 ): Promise<VideoSocialStats | null> {
-  const result = await database.query<VideoSocialStatsRow>(
+  const result = await connection.query<VideoSocialStatsRow>(
     `SELECT
        (SELECT COUNT(*) FROM video_reactions WHERE video_id = videos.id AND reaction = 'like') AS "likeCount",
        (SELECT COUNT(*) FROM video_reactions WHERE video_id = videos.id AND reaction = 'dislike') AS "dislikeCount",
@@ -156,7 +207,7 @@ async function getVideoSocialStats(
        (SELECT reaction FROM video_reactions WHERE video_id = videos.id AND user_id = $2) AS "myReaction",
        (SELECT video_id FROM video_nominations WHERE user_id = $2) AS "myNomination"
      FROM videos
-     WHERE videos.id = $1`,
+     WHERE videos.id = $1 AND videos.moderation_status = 'approved'`,
     [videoId, userId],
   );
   const stats = result.rows[0];
@@ -223,23 +274,86 @@ function isUniqueViolation(error: unknown): boolean {
   );
 }
 
-async function awardCurrentKingOfHillLeader(client?: PoolClient): Promise<void> {
-  const connection = client ?? database;
-  await connection.query(`
-    INSERT INTO king_of_hill_badge_awards (source_video_id, user_id)
-    SELECT leader.id, leader.user_id
-    FROM (
-      SELECT
-        videos.id,
-        videos.user_id
-      FROM videos
-      JOIN video_nominations ON video_nominations.video_id = videos.id
-      GROUP BY videos.id, videos.user_id, videos.created_at
-      ORDER BY COUNT(video_nominations.user_id) DESC, videos.created_at DESC, videos.id DESC
-      LIMIT 1
-    ) AS leader
-    ON CONFLICT (source_video_id) DO NOTHING
+async function getDailyTopThree(
+  connection: DatabaseConnection = database,
+): Promise<RankedVideo[]> {
+  const result = await connection.query<RankedVideo>(`
+    SELECT
+      videos.id,
+      videos.user_id AS "userId",
+      videos.caption,
+      COUNT(video_nominations.user_id)::int AS "nominationCount"
+    FROM videos
+    JOIN video_nominations ON video_nominations.video_id = videos.id
+    WHERE videos.moderation_status = 'approved'
+      AND videos.created_at >=
+        date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+      AND videos.created_at <
+        (date_trunc('day', NOW() AT TIME ZONE 'UTC') + INTERVAL '1 day') AT TIME ZONE 'UTC'
+    GROUP BY videos.id
+    ORDER BY COUNT(video_nominations.user_id) DESC, videos.created_at DESC, videos.id DESC
+    LIMIT 3
   `);
+  return result.rows;
+}
+
+async function notifyDailyLeaderboardEntrants(
+  previousTopThree: RankedVideo[],
+  connection: DatabaseConnection = database,
+): Promise<void> {
+  const previousIds = new Set(previousTopThree.map((video) => video.id));
+  const currentTopThree = await getDailyTopThree(connection);
+  const entrants = currentTopThree.filter((video) => !previousIds.has(video.id));
+
+  for (const video of entrants) {
+    await connection.query(
+      `INSERT INTO in_app_notifications
+         (id, user_id, notification_type, video_id, video_caption, event_key)
+       VALUES (
+         $1,
+         $2,
+         'daily_top_three',
+         $3,
+         $4,
+         to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD')
+       )
+       ON CONFLICT (user_id, notification_type, video_id, event_key) DO NOTHING`,
+      [randomUUID(), video.userId, video.id, video.caption],
+    );
+  }
+}
+
+async function awardCurrentKingOfHillLeader(
+  connection: DatabaseConnection = database,
+): Promise<void> {
+  await connection.query(
+    `WITH leader AS (
+       SELECT
+         videos.id,
+         videos.user_id,
+         videos.caption
+       FROM videos
+       JOIN video_nominations ON video_nominations.video_id = videos.id
+       WHERE videos.moderation_status = 'approved'
+       GROUP BY videos.id, videos.user_id, videos.caption, videos.created_at
+       ORDER BY COUNT(video_nominations.user_id) DESC, videos.created_at DESC, videos.id DESC
+       LIMIT 1
+     ),
+     awarded AS (
+       INSERT INTO king_of_hill_badge_awards (source_video_id, user_id)
+       SELECT leader.id, leader.user_id
+       FROM leader
+       ON CONFLICT (source_video_id) DO NOTHING
+       RETURNING source_video_id, user_id
+     )
+     INSERT INTO in_app_notifications
+       (id, user_id, notification_type, video_id, video_caption, event_key)
+     SELECT $1, awarded.user_id, 'king_of_hill', leader.id, leader.caption, 'all_time'
+     FROM awarded
+     JOIN leader ON leader.id = awarded.source_video_id
+     ON CONFLICT (user_id, notification_type, video_id, event_key) DO NOTHING`,
+    [randomUUID()],
+  );
 }
 
 async function getKingOfHillBadgeCount(userId: string): Promise<number> {
@@ -353,9 +467,14 @@ app.get("/api/profile", requireAuthentication, async (_request, response, next) 
     );
     const kingOfHillBadgeCount = await getKingOfHillBadgeCount(userId);
     const followCounts = await getFollowCounts(userId);
+    const administratorResult = await database.query<{ isAdmin: boolean }>(
+      "SELECT is_admin AS \"isAdmin\" FROM app_users WHERE id = $1",
+      [userId],
+    );
     response.json({
       profile: result.rows[0] ?? null,
       kingOfHillBadgeCount,
+      isAdmin: administratorResult.rows[0].isAdmin,
       ...followCounts,
     });
   } catch (error) {
@@ -372,7 +491,7 @@ app.get("/api/profile/videos", requireAuthentication, async (_request, response,
          caption,
          created_at AS "createdAt"
        FROM videos
-       WHERE user_id = $1
+       WHERE user_id = $1 AND moderation_status = 'approved'
        ORDER BY created_at DESC, id DESC`,
       [userId],
     );
@@ -381,6 +500,96 @@ app.get("/api/profile/videos", requireAuthentication, async (_request, response,
     next(error);
   }
 });
+
+app.get(
+  "/api/admin/moderation/videos",
+  requireAuthentication,
+  requireAdministrator,
+  async (_request, response, next) => {
+    try {
+      const result = await database.query<AdminModerationVideoRow>(
+        `SELECT
+           videos.id,
+           videos.caption,
+           videos.moderation_reason AS reason,
+           videos.created_at AS "createdAt",
+           app_users.email AS "uploaderEmail"
+         FROM videos
+         JOIN app_users ON app_users.id = videos.user_id
+         WHERE videos.moderation_status = 'pending_review'
+         ORDER BY videos.created_at ASC, videos.id ASC`,
+      );
+      response.json({
+        videos: result.rows.map((video) => ({
+          ...video,
+          streamPath: `/api/videos/${video.id}/stream`,
+        })),
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+app.post(
+  "/api/admin/moderation/videos/:id",
+  requireAuthentication,
+  requireAdministrator,
+  async (request, response, next) => {
+    const videoId = parseVideoId(request.params.id);
+    if (!videoId) {
+      response.status(404).json({ error: "Video not found." });
+      return;
+    }
+
+    const decision = isRecord(request.body) ? request.body.decision : undefined;
+    if (decision !== "approve" && decision !== "reject") {
+      response.status(400).json({ error: "Choose approve or reject." });
+      return;
+    }
+
+    try {
+      const result = await database.query<{ fileName: string }>(
+        `UPDATE videos
+        SET moderation_status = $2::varchar,
+            moderation_reason = CASE
+              WHEN $2::varchar = 'rejected' THEN 'admin_rejected'
+              ELSE NULL
+            END,
+             moderated_by = $3,
+             moderated_at = NOW()
+         WHERE id = $1 AND moderation_status = 'pending_review'
+         RETURNING file_name AS "fileName"`,
+        [
+          videoId,
+          decision === "approve" ? "approved" : "rejected",
+          response.locals.userId,
+        ],
+      );
+      const video = result.rows[0];
+      if (!video) {
+        response.status(404).json({ error: "Pending video not found." });
+        return;
+      }
+
+      if (decision === "reject") {
+        try {
+          await removeVideo(video.fileName);
+        } catch (cleanupError) {
+          console.error("Failed to remove a rejected video:", cleanupError);
+          next(cleanupError);
+          return;
+        }
+      }
+      response.json({
+        id: videoId,
+        moderationStatus: decision === "approve" ? "approved" : "rejected",
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
 
 app.put("/api/profile", requireAuthentication, async (request, response, next) => {
   const profile = parseProfile(request.body);
@@ -409,7 +618,16 @@ app.put("/api/profile", requireAuthentication, async (request, response, next) =
     );
     const kingOfHillBadgeCount = await getKingOfHillBadgeCount(userId);
     const followCounts = await getFollowCounts(userId);
-    response.json({ profile: result.rows[0], kingOfHillBadgeCount, ...followCounts });
+    const administratorResult = await database.query<{ isAdmin: boolean }>(
+      "SELECT is_admin AS \"isAdmin\" FROM app_users WHERE id = $1",
+      [userId],
+    );
+    response.json({
+      profile: result.rows[0],
+      kingOfHillBadgeCount,
+      isAdmin: administratorResult.rows[0].isAdmin,
+      ...followCounts,
+    });
   } catch (error) {
     next(error);
   }
@@ -525,6 +743,54 @@ app.delete(
   },
 );
 
+app.get("/api/notifications", requireAuthentication, async (_request, response, next) => {
+  try {
+    const userId: string = response.locals.userId;
+    const [notifications, unreadCount] = await Promise.all([
+      database.query<NotificationRow>(
+        `SELECT
+           id,
+           notification_type AS "type",
+           video_id AS "videoId",
+           video_caption AS "videoCaption",
+           created_at AS "createdAt",
+           read_at AS "readAt"
+         FROM in_app_notifications
+         WHERE user_id = $1
+         ORDER BY created_at DESC, id DESC
+         LIMIT 50`,
+        [userId],
+      ),
+      database.query<UnreadNotificationCountRow>(
+        `SELECT COUNT(*)::int AS "unreadCount"
+         FROM in_app_notifications
+         WHERE user_id = $1 AND read_at IS NULL`,
+        [userId],
+      ),
+    ]);
+    response.json({
+      notifications: notifications.rows,
+      unreadCount: unreadCount.rows[0].unreadCount,
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/notifications/read", requireAuthentication, async (_request, response, next) => {
+  try {
+    const result = await database.query(
+      `UPDATE in_app_notifications
+       SET read_at = NOW()
+       WHERE user_id = $1 AND read_at IS NULL`,
+      [response.locals.userId],
+    );
+    response.json({ updatedCount: result.rowCount ?? 0 });
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.get("/api/videos", requireAuthentication, async (request, response, next) => {
   const offsetText = request.query.offset;
   const offset =
@@ -542,6 +808,7 @@ app.get("/api/videos", requireAuthentication, async (request, response, next) =>
          videos.mime_type AS "mimeType",
          videos.created_at AS "createdAt"
        FROM videos
+       WHERE videos.moderation_status = 'approved'
        ORDER BY videos.created_at DESC, videos.id DESC
        LIMIT 21 OFFSET $1`,
       [offset],
@@ -567,11 +834,27 @@ app.get("/api/videos/king-of-the-hill", requireAuthentication, async (_request, 
          COUNT(video_nominations.user_id)::int AS "nominationCount"
        FROM videos
        JOIN video_nominations ON video_nominations.video_id = videos.id
+       WHERE videos.moderation_status = 'approved'
        GROUP BY videos.id
        ORDER BY COUNT(video_nominations.user_id) DESC, videos.created_at DESC, videos.id DESC
        LIMIT 3`,
     );
     response.json({ videos: result.rows });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/videos/daily-leaderboard", requireAuthentication, async (_request, response, next) => {
+  try {
+    const videos = await getDailyTopThree();
+    response.json({
+      videos: videos.map(({ id, caption, nominationCount }) => ({
+        id,
+        caption,
+        nominationCount,
+      })),
+    });
   } catch (error) {
     next(error);
   }
@@ -603,13 +886,18 @@ app.put("/api/videos/:id/nomination", requireAuthentication, async (request, res
     return;
   }
 
+  const client = await database.connect();
+  let transactionOpen = false;
   try {
+    await client.query("BEGIN");
+    transactionOpen = true;
     const userId: string = response.locals.userId;
-    const result = await database.query(
+    const previousDailyTopThree = await getDailyTopThree(client);
+    const result = await client.query(
       `INSERT INTO video_nominations (user_id, video_id)
        SELECT $1, videos.id
        FROM videos
-       WHERE videos.id = $2
+       WHERE videos.id = $2 AND videos.moderation_status = 'approved'
        ON CONFLICT (user_id) DO UPDATE SET
          video_id = EXCLUDED.video_id,
          updated_at = NOW()
@@ -617,19 +905,35 @@ app.put("/api/videos/:id/nomination", requireAuthentication, async (request, res
       [userId, videoId],
     );
     if (result.rowCount === 0) {
+      await client.query("ROLLBACK");
+      transactionOpen = false;
       response.status(404).json({ error: "Video not found." });
       return;
     }
 
-    await awardCurrentKingOfHillLeader();
-    const stats = await getVideoSocialStats(videoId, userId);
+    await notifyDailyLeaderboardEntrants(previousDailyTopThree, client);
+    await awardCurrentKingOfHillLeader(client);
+    const stats = await getVideoSocialStats(videoId, userId, client);
     if (!stats) {
+      await client.query("ROLLBACK");
+      transactionOpen = false;
       response.status(404).json({ error: "Video not found." });
       return;
     }
+    await client.query("COMMIT");
+    transactionOpen = false;
     response.json(stats);
   } catch (error) {
+    if (transactionOpen) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        console.error("Failed to roll back a video nomination:", rollbackError);
+      }
+    }
     next(error);
+  } finally {
+    client.release();
   }
 });
 
@@ -647,7 +951,10 @@ app.put("/api/videos/:id/reaction", requireAuthentication, async (request, respo
   }
 
   try {
-    const video = await database.query("SELECT 1 FROM videos WHERE id = $1", [videoId]);
+    const video = await database.query(
+      "SELECT 1 FROM videos WHERE id = $1 AND moderation_status = 'approved'",
+      [videoId],
+    );
     if (video.rowCount === 0) {
       response.status(404).json({ error: "Video not found." });
       return;
@@ -689,7 +996,10 @@ app.get("/api/videos/:id/comments", requireAuthentication, async (request, respo
   }
 
   try {
-    const video = await database.query("SELECT 1 FROM videos WHERE id = $1", [videoId]);
+    const video = await database.query(
+      "SELECT 1 FROM videos WHERE id = $1 AND moderation_status = 'approved'",
+      [videoId],
+    );
     if (video.rowCount === 0) {
       response.status(404).json({ error: "Video not found." });
       return;
@@ -736,7 +1046,7 @@ app.post("/api/videos/:id/comments", requireAuthentication, async (request, resp
          INSERT INTO video_comments (id, video_id, user_id, body)
          SELECT $1, videos.id, $3, $4
          FROM videos
-         WHERE videos.id = $2
+         WHERE videos.id = $2 AND videos.moderation_status = 'approved'
          RETURNING id, user_id, body, created_at
        )
        SELECT
@@ -771,7 +1081,7 @@ app.post("/api/videos/:id/shares", requireAuthentication, async (request, respon
       `INSERT INTO video_shares (id, video_id, user_id)
        SELECT $1, videos.id, $3
        FROM videos
-       WHERE videos.id = $2
+       WHERE videos.id = $2 AND videos.moderation_status = 'approved'
        RETURNING id`,
       [randomUUID(), videoId, response.locals.userId],
     );
@@ -801,6 +1111,7 @@ app.delete("/api/videos/:id", requireAuthentication, async (request, response, n
   const client = await database.connect();
   try {
     await client.query("BEGIN");
+    const previousDailyTopThree = await getDailyTopThree(client);
     const result = await client.query<{ fileName: string }>(
       `DELETE FROM videos
        WHERE id = $1 AND user_id = $2
@@ -814,6 +1125,7 @@ app.delete("/api/videos/:id", requireAuthentication, async (request, response, n
       return;
     }
 
+    await notifyDailyLeaderboardEntrants(previousDailyTopThree, client);
     await awardCurrentKingOfHillLeader(client);
     await removeVideo(video.fileName);
     await client.query("COMMIT");
@@ -852,17 +1164,65 @@ app.post(
     const id = randomUUID();
     try {
       await persistVideo(file.path, file.filename, file.mimetype);
+      let classification: "related" | "unrelated" | "uncertain";
+      let moderationReason: "uncertain" | "analysis_unavailable" | null = null;
+      try {
+        classification = await analyzeVideo(
+          getVideoStorageUri(file.filename),
+          file.mimetype,
+          caption,
+        );
+        if (classification === "uncertain") {
+          moderationReason = "uncertain";
+        }
+      } catch (moderationError) {
+        console.warn(
+          "Video moderation is unavailable; keeping the upload pending:",
+          moderationError,
+        );
+        classification = "uncertain";
+        moderationReason = "analysis_unavailable";
+      }
+
+      if (classification === "unrelated") {
+        await removeVideo(file.filename);
+        response.status(422).json({
+          error: "This clip appears unrelated to the wrestling community and was not published.",
+        });
+        return;
+      }
+
+      const moderationStatus = classification === "related" ? "approved" : "pending_review";
       const result = await database.query<VideoRow>(
-        `INSERT INTO videos (id, user_id, file_name, mime_type, caption)
-         VALUES ($1, $2, $3, $4, $5)
+        `INSERT INTO videos (
+           id, user_id, file_name, mime_type, caption, moderation_status, moderation_reason
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          RETURNING
            id,
            caption,
            mime_type AS "mimeType",
            created_at AS "createdAt",
            file_name AS "fileName"`,
-        [id, response.locals.userId, file.filename, file.mimetype, caption],
+        [
+          id,
+          response.locals.userId,
+          file.filename,
+          file.mimetype,
+          caption,
+          moderationStatus,
+          moderationReason,
+        ],
       );
+      if (moderationStatus === "pending_review") {
+        response.status(202).json({
+          id,
+          moderationStatus,
+          message: "Your clip is awaiting admin review before it appears in the feed.",
+        });
+        return;
+      }
+
       const video = result.rows[0];
       response.status(201).json({
         id: video.id,
@@ -905,8 +1265,13 @@ app.get("/api/videos/:id/stream", requireAuthentication, async (request, respons
     const result = await database.query<{ fileName: string; mimeType: string }>(
       `SELECT file_name AS "fileName", mime_type AS "mimeType"
        FROM videos
-       WHERE id = $1`,
-      [videoId],
+       WHERE id = $1
+         AND (
+           moderation_status = 'approved'
+           OR (moderation_status = 'pending_review' AND user_id = $2)
+           OR EXISTS (SELECT 1 FROM app_users WHERE id = $2 AND is_admin)
+         )`,
+      [videoId, response.locals.userId],
     );
     const video = result.rows[0];
     if (!video) {

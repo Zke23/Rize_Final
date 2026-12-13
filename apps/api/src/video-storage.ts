@@ -30,6 +30,12 @@ export async function persistVideo(
   await unlink(filePath);
 }
 
+export function getVideoStorageUri(fileName: string): string | null {
+  return bucket && config.gcsBucket
+    ? `gs://${config.gcsBucket}/${fileName}`
+    : null;
+}
+
 export async function removeVideo(fileName: string): Promise<void> {
   if (bucket) {
     await bucket.file(fileName).delete({ ignoreNotFound: true });

@@ -33,4 +33,7 @@ export const config = {
       ? tmpdir()
       : process.env.VIDEO_STORAGE_DIR ?? resolve(__dirname, "../../../uploads"),
   gcsBucket,
+  googleCloudProject: process.env.GOOGLE_CLOUD_PROJECT,
+  googleCloudLocation: process.env.GOOGLE_CLOUD_LOCATION ?? "global",
+  vertexAiModel: process.env.VERTEX_AI_MODEL ?? "gemini-3.8-flash",
 };
