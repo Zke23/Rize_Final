@@ -29,6 +29,8 @@ const sampleKingVideos = [
 
 interface VideoClip {
   id: string;
+  userId: string;
+  canBlock: boolean;
   caption: string;
   mimeType: string;
   createdAt: string;
@@ -60,6 +62,8 @@ interface KingOfHillVideo {
 
 interface VideoComment {
   id: string;
+  userId: string;
+  canBlock: boolean;
   text: string;
   authorSchool: string;
   createdAt: string;
@@ -119,6 +123,8 @@ function parseVideoComment(value: unknown): VideoComment {
   if (
     !isRecord(value) ||
     typeof value.id !== "string" ||
+    typeof value.userId !== "string" ||
+    typeof value.canBlock !== "boolean" ||
     typeof value.text !== "string" ||
     typeof value.authorSchool !== "string" ||
     typeof value.createdAt !== "string"
@@ -127,6 +133,8 @@ function parseVideoComment(value: unknown): VideoComment {
   }
   return {
     id: value.id,
+    userId: value.userId,
+    canBlock: value.canBlock,
     text: value.text,
     authorSchool: value.authorSchool,
     createdAt: value.createdAt,
@@ -377,6 +385,8 @@ function parseVideoPage(value: unknown): VideoPage {
     if (
       !isRecord(item) ||
       typeof item.id !== "string" ||
+      typeof item.userId !== "string" ||
+      typeof item.canBlock !== "boolean" ||
       typeof item.caption !== "string" ||
       typeof item.mimeType !== "string" ||
       typeof item.createdAt !== "string" ||
@@ -386,6 +396,8 @@ function parseVideoPage(value: unknown): VideoPage {
     }
     return {
       id: item.id,
+      userId: item.userId,
+      canBlock: item.canBlock,
       caption: item.caption,
       mimeType: item.mimeType,
       createdAt: item.createdAt,
@@ -500,6 +512,18 @@ export default function VideoFeedScreen({ token }: VideoFeedScreenProps) {
       void loadDailyLeaderboard();
     },
     [loadDailyLeaderboard, loadKingOfHill],
+  );
+
+  const handleUserBlocked = useCallback(
+    (userId: string): void => {
+      setVideos((currentVideos) =>
+        currentVideos.filter((video) => video.userId !== userId),
+      );
+      void loadVideos(true);
+      void loadKingOfHill();
+      void loadDailyLeaderboard();
+    },
+    [loadDailyLeaderboard, loadKingOfHill, loadVideos],
   );
 
   async function uploadVideo(): Promise<void> {
@@ -638,6 +662,7 @@ export default function VideoFeedScreen({ token }: VideoFeedScreenProps) {
                 myNominationId={myNominationId}
                 nominationVersion={nominationVersion}
                 onNominationChanged={handleNominationChanged}
+                onUserBlocked={handleUserBlocked}
               />
             )}
             getItemLayout={
@@ -736,6 +761,7 @@ interface VideoFeedItemProps {
   myNominationId: string | null;
   nominationVersion: number;
   onNominationChanged: (videoId: string) => void;
+  onUserBlocked: (userId: string) => void;
 }
 
 function VideoFeedItem({
@@ -746,6 +772,7 @@ function VideoFeedItem({
   myNominationId,
   nominationVersion,
   onNominationChanged,
+  onUserBlocked,
 }: VideoFeedItemProps) {
   const [muted, setMuted] = useState(true);
   const [social, setSocial] = useState<VideoSocial | null>(null);
@@ -758,6 +785,8 @@ function VideoFeedItem({
   const [commentError, setCommentError] = useState("");
   const [commentDraft, setCommentDraft] = useState("");
   const [isSubmittingComment, setIsSubmittingComment] = useState(false);
+  const [blockError, setBlockError] = useState("");
+  const [blockingUserId, setBlockingUserId] = useState<string | null>(null);
   const source = useMemo(
     () => ({
       uri: `${apiUrl}${clip.streamPath}`,
@@ -939,6 +968,69 @@ function VideoFeedItem({
     }
   }
 
+  async function blockUser(userId: string): Promise<void> {
+    if (blockingUserId !== null) {
+      return;
+    }
+
+    setBlockingUserId(userId);
+    setBlockError("");
+    try {
+      const result = await apiRequest(
+        `/api/blocks/${encodeURIComponent(userId)}`,
+        { token, method: "POST" },
+      );
+      if (!isRecord(result) || result.blocked !== true) {
+        throw new Error("The API returned an invalid block response.");
+      }
+      setComments((currentComments) =>
+        currentComments.filter((comment) => comment.userId !== userId),
+      );
+      onUserBlocked(userId);
+    } catch (blockError) {
+      setBlockError(errorMessage(blockError));
+    } finally {
+      setBlockingUserId(null);
+    }
+  }
+
+  function blockUploader(): void {
+    if (!clip.canBlock) {
+      return;
+    }
+    void blockUser(clip.userId);
+  }
+
+  function confirmBlockUploader(): void {
+    Alert.alert(
+      "Block this wrestler?",
+      "You won’t see each other’s profiles or clips, and follows will be removed. They won’t be notified.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Block",
+          style: "destructive",
+          onPress: blockUploader,
+        },
+      ],
+    );
+  }
+
+  function confirmBlockCommenter(comment: VideoComment): void {
+    Alert.alert(
+      "Block this wrestler?",
+      "You won’t see each other’s profiles or clips, and follows will be removed. They won’t be notified.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Block",
+          style: "destructive",
+          onPress: () => void blockUser(comment.userId),
+        },
+      ],
+    );
+  }
+
   return (
     <View style={[styles.videoItem, { height }]}>
       <VideoView
@@ -957,6 +1049,7 @@ function VideoFeedItem({
             {new Date(clip.createdAt).toLocaleDateString()}
           </Text>
           {socialError ? <Text style={styles.socialError}>{socialError}</Text> : null}
+          {blockError ? <Text style={styles.socialError}>{blockError}</Text> : null}
         </View>
         <View style={styles.socialRail}>
           <Pressable
@@ -1034,6 +1127,19 @@ function VideoFeedItem({
             <Text style={styles.socialLabel}>Share</Text>
             <Text style={styles.socialCount}>{social?.shareCount ?? 0}</Text>
           </Pressable>
+          {clip.canBlock ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Block this wrestler"
+              disabled={blockingUserId !== null}
+              onPress={confirmBlockUploader}
+              style={styles.socialButton}
+            >
+              <Text style={styles.socialLabel}>
+                {blockingUserId === clip.userId ? "Blocking..." : "Block"}
+              </Text>
+            </Pressable>
+          ) : null}
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={muted ? "Turn sound on" : "Mute video"}
@@ -1070,6 +1176,9 @@ function VideoFeedItem({
                 <Text style={styles.commentsCloseText}>Close</Text>
               </Pressable>
             </View>
+            {blockError ? (
+              <Text style={styles.socialError}>{blockError}</Text>
+            ) : null}
             {areCommentsLoading ? (
               <ActivityIndicator color="#f3a64a" />
             ) : commentError ? (
@@ -1093,9 +1202,25 @@ function VideoFeedItem({
                   <View key={comment.id} style={styles.commentItem}>
                     <View style={styles.commentMetadata}>
                       <Text style={styles.commentAuthor}>{comment.authorSchool}</Text>
-                      <Text style={styles.commentDate}>
-                        {new Date(comment.createdAt).toLocaleDateString()}
-                      </Text>
+                      <View style={styles.commentActions}>
+                        <Text style={styles.commentDate}>
+                          {new Date(comment.createdAt).toLocaleDateString()}
+                        </Text>
+                        {comment.canBlock ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={`Block ${comment.authorSchool}`}
+                            disabled={blockingUserId !== null}
+                            onPress={() => confirmBlockCommenter(comment)}
+                          >
+                            <Text style={styles.commentsCloseText}>
+                              {blockingUserId === comment.userId
+                                ? "Blocking..."
+                                : "Block"}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                      </View>
                     </View>
                     <Text style={styles.commentText}>{comment.text}</Text>
                   </View>
@@ -1570,6 +1695,11 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
     gap: 12,
+  },
+  commentActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
   },
   commentAuthor: {
     color: "#f3a64a",
