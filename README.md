@@ -11,7 +11,8 @@ Matroom is an active local-development prototype. The main account, video, and s
 - Email/password registration and sign-in; account profiles store weight class, school, and season record.
 - A vertical video feed with MP4/MOV uploads, captions, authenticated playback, and profile-owned video removal.
 - Per-account likes and dislikes, comments, and share counts. Commenters are labeled by school when available. The device share menu shares a caption and video ID.
-- A King of the Hill leaderboard. Each account has one nomination and can move it to another video. Three animated sample leaders appear until real nominations exist.
+- A Community screen lets wrestlers find public profiles by school or weight class, follow or unfollow them, and see follower/following totals. Account email addresses are not exposed.
+- A King of the Hill leaderboard. Each account has one nomination and can move it to another video. The owner earns one permanent badge the first time each distinct video reaches #1; accumulated badges appear on their profile. Three animated sample leaders appear until real nominations exist.
 - Docker Compose services for the API, PostgreSQL, and Redis. Video files persist in the `videos_data` volume.
 - Video storage can use the local Docker volume for development or a Google Cloud Storage bucket for Cloud Run.
 

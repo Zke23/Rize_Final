@@ -28,6 +28,17 @@ export async function initializeSchema(): Promise<void> {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
+    CREATE TABLE IF NOT EXISTS wrestler_follows (
+      follower_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+      followed_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (follower_id, followed_id),
+      CHECK (follower_id <> followed_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS wrestler_follows_followed_id_idx
+      ON wrestler_follows(followed_id);
+
     CREATE TABLE IF NOT EXISTS videos (
       id UUID PRIMARY KEY,
       user_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
@@ -38,6 +49,16 @@ export async function initializeSchema(): Promise<void> {
     );
 
     CREATE INDEX IF NOT EXISTS videos_created_at_idx ON videos(created_at DESC, id DESC);
+
+    -- Keep award history when its source video is removed.
+    CREATE TABLE IF NOT EXISTS king_of_hill_badge_awards (
+      source_video_id UUID PRIMARY KEY,
+      user_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+      awarded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE INDEX IF NOT EXISTS king_of_hill_badge_awards_user_id_idx
+      ON king_of_hill_badge_awards(user_id);
 
     CREATE TABLE IF NOT EXISTS video_reactions (
       video_id UUID NOT NULL REFERENCES videos(id) ON DELETE CASCADE,

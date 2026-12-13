@@ -76,6 +76,202 @@ test("registration, login, and logout manage an authenticated session", async ()
   }
 });
 
+test("King of the Hill badges accumulate once per distinct winning video", async () => {
+  const ownerEmail = `ci-${randomUUID()}@example.com`;
+  const voterEmails = Array.from(
+    { length: 3 },
+    () => `ci-${randomUUID()}@example.com`,
+  );
+  const emails = [ownerEmail, ...voterEmails];
+  const password = "test-password-123";
+  let ownerToken;
+
+  try {
+    const registration = await fetch(`${baseUrl}/api/auth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: ownerEmail, password }),
+    });
+    assert.equal(registration.status, 201);
+    ownerToken = (await registration.json()).token;
+
+    const ownerResult = await database.query(
+      "SELECT id FROM app_users WHERE email = $1",
+      [ownerEmail],
+    );
+    const ownerId = ownerResult.rows[0].id;
+    const voterIds = [];
+    for (const email of voterEmails) {
+      const voterId = randomUUID();
+      await database.query(
+        `INSERT INTO app_users (id, email, password_salt, password_hash)
+         VALUES ($1, $2, 'test', 'test')`,
+        [voterId, email],
+      );
+      voterIds.push(voterId);
+    }
+
+    const videoIds = [randomUUID(), randomUUID()];
+    for (const [index, videoId] of videoIds.entries()) {
+      await database.query(
+        `INSERT INTO videos (id, user_id, file_name, mime_type, caption)
+         VALUES ($1, $2, $3, 'video/mp4', $4)`,
+        [videoId, ownerId, `badge-${videoId}.mp4`, `Badge video ${index + 1}`],
+      );
+    }
+    for (const voterId of voterIds) {
+      await database.query(
+        "INSERT INTO video_nominations (user_id, video_id) VALUES ($1, $2)",
+        [voterId, videoIds[0]],
+      );
+    }
+
+    const authHeaders = { authorization: `Bearer ${ownerToken}` };
+    const firstLeaderboard = await fetch(`${baseUrl}/api/videos/king-of-the-hill`, {
+      headers: authHeaders,
+    });
+    assert.equal(firstLeaderboard.status, 200);
+    assert.equal((await firstLeaderboard.json()).videos[0].id, videoIds[0]);
+
+    const profileBeforeAwards = await fetch(`${baseUrl}/api/profile`, {
+      headers: authHeaders,
+    });
+    assert.equal((await profileBeforeAwards.json()).kingOfHillBadgeCount, 1);
+
+    await fetch(`${baseUrl}/api/videos/king-of-the-hill`, {
+      headers: authHeaders,
+    });
+    const profileAfterRepeatedLeader = await fetch(`${baseUrl}/api/profile`, {
+      headers: authHeaders,
+    });
+    assert.equal((await profileAfterRepeatedLeader.json()).kingOfHillBadgeCount, 1);
+
+    await database.query(
+      "UPDATE video_nominations SET video_id = $1 WHERE user_id = ANY($2::uuid[])",
+      [videoIds[1], voterIds],
+    );
+    const secondLeaderboard = await fetch(`${baseUrl}/api/videos/king-of-the-hill`, {
+      headers: authHeaders,
+    });
+    assert.equal(secondLeaderboard.status, 200);
+    assert.equal((await secondLeaderboard.json()).videos[0].id, videoIds[1]);
+
+    await database.query("DELETE FROM videos WHERE id = $1", [videoIds[0]]);
+    const profileAfterSecondWin = await fetch(`${baseUrl}/api/profile`, {
+      headers: authHeaders,
+    });
+    assert.equal((await profileAfterSecondWin.json()).kingOfHillBadgeCount, 2);
+  } finally {
+    await database.query("DELETE FROM app_users WHERE email = ANY($1::text[])", [emails]);
+  }
+});
+
+test("wrestlers can discover, follow, and unfollow other profiles", async () => {
+  const viewerEmail = `ci-${randomUUID()}@example.com`;
+  const wrestlerEmail = `ci-${randomUUID()}@example.com`;
+  const emails = [viewerEmail, wrestlerEmail];
+  const password = "test-password-123";
+  let viewerToken;
+  let wrestlerToken;
+
+  try {
+    const viewerRegistration = await fetch(`${baseUrl}/api/auth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: viewerEmail, password }),
+    });
+    assert.equal(viewerRegistration.status, 201);
+    viewerToken = (await viewerRegistration.json()).token;
+
+    const wrestlerRegistration = await fetch(`${baseUrl}/api/auth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: wrestlerEmail, password }),
+    });
+    assert.equal(wrestlerRegistration.status, 201);
+    wrestlerToken = (await wrestlerRegistration.json()).token;
+
+    const savedProfile = await fetch(`${baseUrl}/api/profile`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${wrestlerToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        weightClass: "125 lb",
+        school: "North Test University",
+        seasonRecord: "18-2",
+      }),
+    });
+    assert.equal(savedProfile.status, 200);
+
+    const wrestlerIdResult = await database.query(
+      "SELECT id FROM app_users WHERE email = $1",
+      [wrestlerEmail],
+    );
+    const wrestlerId = wrestlerIdResult.rows[0].id;
+    const viewerIdResult = await database.query(
+      "SELECT id FROM app_users WHERE email = $1",
+      [viewerEmail],
+    );
+    const viewerId = viewerIdResult.rows[0].id;
+
+    const search = await fetch(`${baseUrl}/api/wrestlers?search=North`, {
+      headers: { authorization: `Bearer ${viewerToken}` },
+    });
+    assert.equal(search.status, 200);
+    const wrestlers = (await search.json()).wrestlers;
+    const discoveredWrestler = wrestlers.find((wrestler) => wrestler.userId === wrestlerId);
+    assert.ok(discoveredWrestler);
+    assert.equal(discoveredWrestler.school, "North Test University");
+    assert.equal(discoveredWrestler.isFollowing, false);
+    assert.equal("email" in discoveredWrestler, false);
+    assert.equal(wrestlers.some((wrestler) => wrestler.userId === viewerId), false);
+
+    const followUrl = `${baseUrl}/api/wrestlers/${wrestlerId}/follow`;
+    const follow = await fetch(followUrl, {
+      method: "POST",
+      headers: { authorization: `Bearer ${viewerToken}` },
+    });
+    assert.equal(follow.status, 200);
+    const followedWrestler = (await follow.json()).wrestler;
+    assert.equal(followedWrestler.isFollowing, true);
+    assert.equal(followedWrestler.followerCount, 1);
+
+    const duplicateFollow = await fetch(followUrl, {
+      method: "POST",
+      headers: { authorization: `Bearer ${viewerToken}` },
+    });
+    assert.equal((await duplicateFollow.json()).wrestler.followerCount, 1);
+
+    const viewerProfile = await fetch(`${baseUrl}/api/profile`, {
+      headers: { authorization: `Bearer ${viewerToken}` },
+    });
+    const viewerCounts = await viewerProfile.json();
+    assert.equal(viewerCounts.followingCount, 1);
+
+    const selfFollow = await fetch(`${baseUrl}/api/wrestlers/${viewerId}/follow`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${viewerToken}` },
+    });
+    assert.equal(selfFollow.status, 400);
+
+    const unfollow = await fetch(followUrl, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${viewerToken}` },
+    });
+    assert.equal(unfollow.status, 200);
+    assert.equal((await unfollow.json()).wrestler.isFollowing, false);
+
+    const wrestlerProfile = await fetch(`${baseUrl}/api/profile`, {
+      headers: { authorization: `Bearer ${wrestlerToken}` },
+    });
+    assert.equal((await wrestlerProfile.json()).followerCount, 0);
+  } finally {
+    await database.query("DELETE FROM app_users WHERE email = ANY($1::text[])", [emails]);
+  }
+});
+
 test("rejects malformed registration credentials", async () => {
   const response = await fetch(`${baseUrl}/api/auth/register`, {
     method: "POST",
