@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { rm, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { unlink } from "node:fs/promises";
 import cors from "cors";
 import express from "express";
 import type { ErrorRequestHandler } from "express";
@@ -13,6 +12,13 @@ import {
 } from "./auth";
 import { config } from "./config";
 import { cache, database } from "./services";
+import {
+  createVideoReadStream,
+  getVideoSize,
+  persistVideo,
+  removeVideo,
+  type VideoByteRange,
+} from "./video-storage";
 
 export const app = express();
 
@@ -29,7 +35,7 @@ class UnsupportedVideoTypeError extends Error {}
 
 const videoUpload = multer({
   storage: multer.diskStorage({
-    destination: config.videoStorageDir,
+    destination: config.videoUploadDir,
     filename: (_request, file, callback) => {
       callback(null, `${randomUUID()}.${videoExtensions[file.mimetype]}`);
     },
@@ -599,7 +605,7 @@ app.delete("/api/videos/:id", requireAuthentication, async (request, response, n
       return;
     }
 
-    await rm(join(config.videoStorageDir, video.fileName), { force: true });
+    await removeVideo(video.fileName);
     await client.query("COMMIT");
     response.status(204).end();
   } catch (error) {
@@ -635,6 +641,7 @@ app.post(
 
     const id = randomUUID();
     try {
+      await persistVideo(file.path, file.filename, file.mimetype);
       const result = await database.query<VideoRow>(
         `INSERT INTO videos (id, user_id, file_name, mime_type, caption)
          VALUES ($1, $2, $3, $4, $5)
@@ -656,9 +663,21 @@ app.post(
       });
     } catch (error) {
       try {
+        await removeVideo(file.filename);
+      } catch (cleanupError) {
+        console.error("Failed to remove an unrecorded video:", cleanupError);
+      }
+      try {
         await unlink(file.path);
       } catch (cleanupError) {
-        console.error("Failed to remove an unrecorded video upload:", cleanupError);
+        if (
+          typeof cleanupError !== "object" ||
+          cleanupError === null ||
+          !("code" in cleanupError) ||
+          cleanupError.code !== "ENOENT"
+        ) {
+          console.error("Failed to remove a temporary video upload:", cleanupError);
+        }
       }
       next(error);
     }
@@ -685,33 +704,89 @@ app.get("/api/videos/:id/stream", requireAuthentication, async (request, respons
       return;
     }
 
+    const size = await getVideoSize(video.fileName);
+    if (size === null) {
+      response.status(404).json({ error: "Video file not found." });
+      return;
+    }
+
+    const range = parseVideoRange(request.header("range"), size);
+    if (range === undefined) {
+      response.setHeader("Content-Range", `bytes */${size}`);
+      response.status(416).end();
+      return;
+    }
+
     response.type(video.mimeType);
-    response.sendFile(join(config.videoStorageDir, video.fileName), (error) => {
-      if (error) {
-        next(error);
-      }
-    });
+    response.setHeader("Accept-Ranges", "bytes");
+    if (range) {
+      response.status(206);
+      response.setHeader("Content-Range", `bytes ${range.start}-${range.end}/${size}`);
+      response.setHeader("Content-Length", range.end - range.start + 1);
+    } else {
+      response.setHeader("Content-Length", size);
+    }
+
+    const stream = createVideoReadStream(video.fileName, range ?? undefined);
+    stream.on("error", next);
+    stream.pipe(response);
   } catch (error) {
     next(error);
   }
 });
 
+function parseVideoRange(
+  header: string | undefined,
+  size: number,
+): VideoByteRange | null | undefined {
+  if (!header || !header.startsWith("bytes=")) {
+    return null;
+  }
+
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  if (!match || size === 0 || (!match[1] && !match[2])) {
+    return undefined;
+  }
+
+  const requestedStart = match[1] ? Number(match[1]) : null;
+  const requestedEnd = match[2] ? Number(match[2]) : null;
+  if (
+    (requestedStart !== null && !Number.isSafeInteger(requestedStart)) ||
+    (requestedEnd !== null && !Number.isSafeInteger(requestedEnd))
+  ) {
+    return undefined;
+  }
+
+  if (requestedStart === null) {
+    if (requestedEnd === null || requestedEnd === 0) {
+      return undefined;
+    }
+    return { start: Math.max(0, size - requestedEnd), end: size - 1 };
+  }
+
+  if (requestedStart >= size || (requestedEnd !== null && requestedEnd < requestedStart)) {
+    return undefined;
+  }
+  return { start: requestedStart, end: Math.min(requestedEnd ?? size - 1, size - 1) };
+}
+
 app.get("/api/health", async (_request, response) => {
   const [postgresResult, redisResult] = await Promise.allSettled([
     database.query("SELECT 1"),
-    cache.ping(),
+    cache ? cache.ping() : Promise.resolve("disabled"),
   ]);
   const services = {
     postgres: postgresResult.status === "fulfilled" ? "ok" : "unavailable",
-    redis: redisResult.status === "fulfilled" ? "ok" : "unavailable",
+    redis: cache ? (redisResult.status === "fulfilled" ? "ok" : "unavailable") : "disabled",
   };
-  const healthy = postgresResult.status === "fulfilled" && redisResult.status === "fulfilled";
+  const healthy =
+    postgresResult.status === "fulfilled" && (!cache || redisResult.status === "fulfilled");
 
   if (!healthy) {
     if (postgresResult.status === "rejected") {
       console.error("PostgreSQL health check failed:", postgresResult.reason);
     }
-    if (redisResult.status === "rejected") {
+    if (cache && redisResult.status === "rejected") {
       console.error("Redis health check failed:", redisResult.reason);
     }
   }

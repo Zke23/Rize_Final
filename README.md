@@ -13,6 +13,7 @@ Matroom is an active local-development prototype. The main account, video, and s
 - Per-account likes and dislikes, comments, and share counts. Commenters are labeled by school when available. The device share menu shares a caption and video ID.
 - A King of the Hill leaderboard. Each account has one nomination and can move it to another video. Three animated sample leaders appear until real nominations exist.
 - Docker Compose services for the API, PostgreSQL, and Redis. Video files persist in the `videos_data` volume.
+- Video storage can use the local Docker volume for development or a Google Cloud Storage bucket for Cloud Run.
 
 ### Current limitations
 
@@ -20,7 +21,7 @@ Matroom is an active local-development prototype. The main account, video, and s
 - King of the Hill sample cards are demo data, not playable clips.
 - Shared captions and video IDs are not deep links.
 - Sign-in has no email verification or password recovery.
-- Video files use a local Docker volume. A Cloud Run deployment needs object storage such as Google Cloud Storage and production secrets/configuration.
+- Cloud Run still requires production PostgreSQL configuration and a Cloud Storage bucket with access granted to the service account. Redis is optional in production; the current app does not use it for application data.
 
 ## Technology
 
@@ -74,8 +75,11 @@ The Expo app runs on the host rather than in Docker so it can connect to simulat
 ## Features and data
 
 - Video uploads accept MP4 or MOV clips up to 60 seconds and 100 MB. Captions are optional.
-- PostgreSQL stores account profiles, video metadata, reactions, nominations, comments, and share counts. Redis is connected and included in API health checks.
+- PostgreSQL stores account profiles, video metadata, reactions, nominations, comments, and share counts. Redis is used for local health checks but is optional in production.
 - Uploaded video files are stored in the Compose `videos_data` volume. `docker compose down` preserves the volumes.
+- To use Google Cloud Storage instead, set `VIDEO_STORAGE_DRIVER=gcs` and `GCS_BUCKET` to the bucket name. Grant the API's runtime service account permission to create, read, and delete objects in that bucket. The API uses Google Application Default Credentials; do not put a service-account key in the repository.
+- Switching an existing deployment to GCS does not copy files from `videos_data`; migrate those files to the bucket with their existing filenames before switching the database/API over.
+- On Cloud Run, the API listens on the platform-provided `PORT`. Set `DATABASE_URL` to a Secret Manager-backed Cloud SQL connection URL and attach the Cloud SQL instance to the service. `REDIS_URL` can be omitted.
 - **Do not run `docker compose down -v`** unless you intend to delete the database, cache, and uploaded videos.
 
 To run the API directly on the host, start only PostgreSQL and Redis with `docker compose up -d postgres redis`, then run `npm run dev:api` in a separate terminal.
@@ -89,11 +93,42 @@ npm run typecheck
 npm run build --workspace @matroom/api
 ```
 
+Run the API integration tests against a local PostgreSQL database:
+
+```powershell
+docker compose up -d postgres
+$env:DATABASE_URL = "postgresql://matroom:change-this-local-password@localhost:5432/matroom"
+npm run test --workspace @matroom/api
+```
+
 For mobile bundle validation:
 
 ```sh
 npm exec --workspace @matroom/mobile -- expo export --platform ios
 ```
+
+## Continuous integration and deployment
+
+The GitHub Actions workflow at `.github/workflows/ci-cd.yml` runs workspace typechecks and API integration tests on every push and pull request. Successful pushes to `main` deploy the API to Google Cloud Run and smoke-test its `/api/health` URL. The workflow uses GitHub OIDC/Google Workload Identity Federation; do not store service-account key files in GitHub.
+
+Configure these GitHub repository variables before enabling deployment:
+
+| Variable | Value for the inspected project |
+| --- | --- |
+| `GCP_PROJECT_ID` | `rize-final` |
+| `GCP_REGION` | `us-central1` |
+| `GCP_WORKLOAD_IDENTITY_PROVIDER` | Full resource name for a provider restricted to this repository's `main` branch (not yet created) |
+| `GCP_DEPLOYER_SERVICE_ACCOUNT` | Email for a dedicated deployment identity (not yet created) |
+| `GCP_RUNTIME_SERVICE_ACCOUNT` | `matroom-api@rize-final.iam.gserviceaccount.com` |
+| `GCS_BUCKET` | `rize-final-matroom-videos` |
+| `GCP_DATABASE_SECRET` | `matroom-database-url` |
+| `CLOUD_SQL_INSTANCE` | `rize-final:us-central1:rize-final-matroom-db` |
+
+Grant the deployer service account `roles/run.admin`, `roles/cloudbuild.builds.editor`, `roles/artifactregistry.writer`, and `roles/serviceusage.serviceUsageConsumer`; grant it `roles/iam.serviceAccountUser` on the runtime service account. Bind the GitHub Workload Identity principal to the deployer service account with `roles/iam.workloadIdentityUser`, restricted to this repository and the `refs/heads/main` ref. Grant the runtime service account `roles/secretmanager.secretAccessor` on the database secret and `roles/storage.objectAdmin` on the video bucket; enable `roles/cloudsql.client` if using Cloud SQL. Enable Cloud Run, Cloud Build, Artifact Registry, Secret Manager, IAM Credentials, and Cloud SQL Admin (when applicable) APIs in the project. Set up Workload Identity Federation to trust this repository and its `main` branch. The first successful `main` deployment publishes the actual service URL in the GitHub Actions run summary; the workflow fails its smoke test unless that URL returns a healthy API response.
+
+The existing Cloud Run API is <https://matroom-api-lfzccft6va-uc.a.run.app>; its `/api/health` endpoint returned a healthy response during this review. The verified project already has its Cloud Run service, PostgreSQL instance, database secret, and video bucket. The missing piece for automated GitHub deployment is Workload Identity Federation and the corresponding GitHub repository variables. The mobile app must use the API URL as `EXPO_PUBLIC_API_URL`.
+
+Sprint review and retrospective: [docs/sprint-review-retrospective.md](./docs/sprint-review-retrospective.md).
 
 ## AI tool usage
 

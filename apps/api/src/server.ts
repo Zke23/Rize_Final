@@ -5,10 +5,12 @@ import { initializeSchema } from "./schema";
 import { cache, database } from "./services";
 
 async function start(): Promise<void> {
-  await cache.connect();
+  if (cache) {
+    await cache.connect();
+  }
   await database.query("SELECT 1");
   await initializeSchema();
-  await mkdir(config.videoStorageDir, { recursive: true });
+  await mkdir(config.videoUploadDir, { recursive: true });
 
   const server = app.listen(config.port, () => {
     console.log(`Matroom API listening on http://localhost:${config.port}`);
@@ -27,7 +29,11 @@ async function start(): Promise<void> {
         process.exitCode = 1;
       }
 
-      void Promise.all([database.end(), cache.quit()]).catch((shutdownError: unknown) => {
+      const closeConnections: Promise<unknown>[] = [database.end()];
+      if (cache) {
+        closeConnections.push(cache.quit());
+      }
+      void Promise.all(closeConnections).catch((shutdownError: unknown) => {
         console.error("Failed to close API connections:", shutdownError);
         process.exitCode = 1;
       });

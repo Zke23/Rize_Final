@@ -1,0 +1,115 @@
+name: CI/CD
+
+on:
+  push:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Typecheck and test
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: matroom
+          POSTGRES_PASSWORD: matroom
+          POSTGRES_DB: matroom
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U matroom -d matroom"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://matroom:matroom@localhost:5432/matroom
+      VIDEO_STORAGE_DRIVER: local
+      VIDEO_STORAGE_DIR: /tmp/matroom-videos
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck all workspaces
+        run: npm run typecheck
+
+      - name: Test API
+        run: npm run test --workspace @matroom/api
+
+  deploy:
+    name: Deploy API to Cloud Run
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_REGION: ${{ vars.GCP_REGION }}
+      GCP_RUNTIME_SERVICE_ACCOUNT: ${{ vars.GCP_RUNTIME_SERVICE_ACCOUNT }}
+      GCP_DATABASE_SECRET: ${{ vars.GCP_DATABASE_SECRET || 'DATABASE_URL' }}
+      GCS_BUCKET: ${{ vars.GCS_BUCKET }}
+      CLOUD_SQL_INSTANCE: ${{ vars.CLOUD_SQL_INSTANCE }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SERVICE_ACCOUNT }}
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Deploy and verify service
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${GCP_PROJECT_ID:?Set the GCP_PROJECT_ID repository variable}"
+          : "${GCP_REGION:?Set the GCP_REGION repository variable}"
+          : "${GCP_RUNTIME_SERVICE_ACCOUNT:?Set the GCP_RUNTIME_SERVICE_ACCOUNT repository variable}"
+          : "${GCS_BUCKET:?Set the GCS_BUCKET repository variable}"
+          : "${GCP_DATABASE_SECRET:?Set the GCP_DATABASE_SECRET repository variable or use the DATABASE_URL secret name}"
+
+          deploy_args=(
+            --source .
+            --project "$GCP_PROJECT_ID"
+            --region "$GCP_REGION"
+            --allow-unauthenticated
+            --service-account "$GCP_RUNTIME_SERVICE_ACCOUNT"
+            --set-env-vars "VIDEO_STORAGE_DRIVER=gcs,GCS_BUCKET=$GCS_BUCKET"
+            --set-secrets "DATABASE_URL=$GCP_DATABASE_SECRET:latest"
+          )
+          if [[ -n "${CLOUD_SQL_INSTANCE:-}" ]]; then
+            deploy_args+=(--add-cloudsql-instances "$CLOUD_SQL_INSTANCE")
+          fi
+
+          gcloud run deploy matroom-api "${deploy_args[@]}"
+          service_url="$(gcloud run services describe matroom-api \
+            --project "$GCP_PROJECT_ID" \
+            --region "$GCP_REGION" \
+            --format='value(status.url)')"
+          echo "MATROOM_SERVICE_URL=$service_url" >> "$GITHUB_ENV"
+          echo "### Cloud Run deployment" >> "$GITHUB_STEP_SUMMARY"
+          echo "Service URL: $service_url" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Smoke test deployed API
+        run: curl --fail --show-error --retry 12 --retry-delay 10 --retry-connrefused "$MATROOM_SERVICE_URL/api/health"
