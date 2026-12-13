@@ -21,6 +21,8 @@ import { apiRequest, apiUrl, errorMessage, isRecord } from "./api";
 
 const maximumVideoBytes = 100 * 1024 * 1024;
 const pageSize = 20;
+const playbackRates = [1, 0.75, 0.5, 0.25] as const;
+type PlaybackRate = (typeof playbackRates)[number];
 const sampleKingVideos = [
   { id: "sample-escape", title: "Last-Second Escape", nominations: 128 },
   { id: "sample-double-leg", title: "Clean Double-Leg", nominations: 104 },
@@ -419,6 +421,7 @@ export default function VideoFeedScreen({ token }: VideoFeedScreenProps) {
   const [dailyLeaderboardError, setDailyLeaderboardError] = useState("");
   const [myNominationId, setMyNominationId] = useState<string | null>(null);
   const [nominationVersion, setNominationVersion] = useState(0);
+  const [playbackRate, setPlaybackRate] = useState<PlaybackRate>(1);
   const [hasMore, setHasMore] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
   const [feedHeight, setFeedHeight] = useState(0);
@@ -661,6 +664,8 @@ export default function VideoFeedScreen({ token }: VideoFeedScreenProps) {
                 height={feedHeight}
                 myNominationId={myNominationId}
                 nominationVersion={nominationVersion}
+                playbackRate={playbackRate}
+                onPlaybackRateChange={setPlaybackRate}
                 onNominationChanged={handleNominationChanged}
                 onUserBlocked={handleUserBlocked}
               />
@@ -760,6 +765,8 @@ interface VideoFeedItemProps {
   height: number;
   myNominationId: string | null;
   nominationVersion: number;
+  playbackRate: PlaybackRate;
+  onPlaybackRateChange: (playbackRate: PlaybackRate) => void;
   onNominationChanged: (videoId: string) => void;
   onUserBlocked: (userId: string) => void;
 }
@@ -771,6 +778,8 @@ function VideoFeedItem({
   height,
   myNominationId,
   nominationVersion,
+  playbackRate,
+  onPlaybackRateChange,
   onNominationChanged,
   onUserBlocked,
 }: VideoFeedItemProps) {
@@ -835,9 +844,19 @@ function VideoFeedItem({
     }
   }, [active, player]);
 
+  useEffect(() => {
+    player.playbackRate = playbackRate;
+  }, [playbackRate, player]);
+
   function toggleMuted(): void {
     player.muted = !muted;
     setMuted(!muted);
+  }
+
+  function cyclePlaybackRate(): void {
+    const currentIndex = playbackRates.indexOf(playbackRate);
+    const nextRate = playbackRates[(currentIndex + 1) % playbackRates.length];
+    onPlaybackRateChange(nextRate);
   }
 
   async function updateReaction(reaction: Exclude<VideoReaction, null>): Promise<void> {
@@ -1140,6 +1159,15 @@ function VideoFeedItem({
               </Text>
             </Pressable>
           ) : null}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Playback speed ${playbackRate} times`}
+            accessibilityHint="Cycles through normal, three-quarter, half, and quarter speed"
+            onPress={cyclePlaybackRate}
+            style={styles.soundButton}
+          >
+            <Text style={styles.soundButtonText}>Speed {playbackRate}x</Text>
+          </Pressable>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={muted ? "Turn sound on" : "Mute video"}

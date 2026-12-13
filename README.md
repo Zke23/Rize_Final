@@ -9,7 +9,7 @@ Matroom is an active local-development prototype. The main account, video, and s
 ### Implemented
 
 - Email/password registration and sign-in; account profiles store weight class, school, and season record.
-- A vertical video feed with MP4/MOV uploads, captions, authenticated playback, and profile-owned video removal.
+- A vertical video feed with MP4/MOV uploads, captions, authenticated playback, and profile-owned video removal. Playback speed can be cycled between normal, 0.75x, 0.5x, and 0.25x across clips.
 - Per-account likes and dislikes, comments, and share counts. Commenters are labeled by school when available. The device share menu shares a caption and video ID.
 - A Community screen lets wrestlers find public profiles by school or weight class, follow or unfollow them, and see follower/following totals. Account email addresses are not exposed.
 - Users can block accounts from Community, clips, and comments. Blocking hides profiles and clips in both directions, prevents further interactions, removes mutual follows, and supports unblocking from Profile without notifying the blocked user.
