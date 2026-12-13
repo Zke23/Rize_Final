@@ -1,5 +1,4 @@
 import { StatusBar } from "expo-status-bar";
-import * as SecureStore from "expo-secure-store";
 import { useCallback, useEffect, useState } from "react";
 import {
   ActivityIndicator,
@@ -14,6 +13,7 @@ import {
 } from "react-native";
 import { ApiError, apiRequest, errorMessage, isRecord } from "./api";
 import ModerationScreen from "./ModerationScreen";
+import * as secureStorage from "./secureStorage";
 import VideoFeedScreen from "./VideoFeedScreen";
 
 const sessionStorageKey = "matroom.session";
@@ -328,7 +328,7 @@ export default function App() {
       setProfileReady(true);
     } catch (loadError) {
       if (loadError instanceof ApiError && loadError.status === 401) {
-        await SecureStore.deleteItemAsync(sessionStorageKey);
+        await secureStorage.deleteItemAsync(sessionStorageKey);
         setSessionToken(null);
         setProfileReady(false);
         setError("Your session expired. Please sign in again.");
@@ -343,7 +343,7 @@ export default function App() {
     const restoreSession = async (): Promise<void> => {
       try {
         try {
-          const savedDock = await SecureStore.getItemAsync(
+          const savedDock = await secureStorage.getItemAsync(
             navigationDockStorageKey,
           );
           if (active && savedDock !== null) {
@@ -365,7 +365,7 @@ export default function App() {
         if (!active) {
           return;
         }
-        const token = await SecureStore.getItemAsync(sessionStorageKey);
+        const token = await secureStorage.getItemAsync(sessionStorageKey);
         if (!active) {
           return;
         }
@@ -418,7 +418,7 @@ export default function App() {
           body: { email, password },
         }),
       );
-      await SecureStore.setItemAsync(sessionStorageKey, session.token);
+      await secureStorage.setItemAsync(sessionStorageKey, session.token);
       setSessionToken(session.token);
       setEmail(session.email);
       setPassword("");
@@ -475,7 +475,7 @@ export default function App() {
         token: sessionToken,
         method: "POST",
       });
-      await SecureStore.deleteItemAsync(sessionStorageKey);
+      await secureStorage.deleteItemAsync(sessionStorageKey);
       setSessionToken(null);
       setProfileReady(false);
       setHasProfile(false);
@@ -503,7 +503,7 @@ export default function App() {
     setNavigationDockNotice("");
     setIsSavingNavigationDock(true);
     try {
-      await SecureStore.setItemAsync(navigationDockStorageKey, dock);
+      await secureStorage.setItemAsync(navigationDockStorageKey, dock);
       setNavigationDock(dock);
       setNavigationDockNotice(`Navigation moved to the ${dock} edge.`);
     } catch (saveError) {

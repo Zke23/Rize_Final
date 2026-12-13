@@ -79,6 +79,17 @@ Matroom is an active local-development prototype. The main account, video, and s
 
 The Expo app runs on the host rather than in Docker so it can connect to simulators and physical devices.
 
+### Public browser showcase
+
+The mobile app can also be exported as a web build and served from a separate Cloud Run service. Set `EXPO_PUBLIC_API_URL` in `apps/mobile/.env` to the public API URL, then run these commands from the repository root for a manual deployment:
+
+```sh
+npm exec --workspace @matroom/mobile -- expo export --platform web
+gcloud run deploy matroom-web --source apps/mobile --project rize-final --region us-central1 --allow-unauthenticated --port 8080
+```
+
+The web service serves the app at its root URL. The local `.env` file is excluded from the Cloud Build source upload; the API URL is embedded in the exported web bundle. Web sessions use browser `localStorage` because Expo SecureStore is native-only, so use demo accounts rather than sensitive production accounts. The GitHub Actions workflow also builds and deploys this web service on successful pushes to `main`.
+
 ## Features and data
 
 - Video uploads accept MP4 or MOV clips up to 60 seconds and 100 MB. Captions are optional.
@@ -118,24 +129,24 @@ npm exec --workspace @matroom/mobile -- expo export --platform ios
 
 ## Continuous integration and deployment
 
-The GitHub Actions workflow at `.github/workflows/ci-cd.yml` runs workspace typechecks and API integration tests on every push and pull request. Successful pushes to `main` deploy the API to Google Cloud Run and smoke-test its `/api/health` URL. The workflow uses GitHub OIDC/Google Workload Identity Federation; do not store service-account key files in GitHub.
+The GitHub Actions workflow at `.github/workflows/ci-cd.yml` runs workspace typechecks, API integration tests, and an Expo web export on pushes and pull requests. After a successful push to `main`, it authenticates through GitHub OIDC and Google Workload Identity Federation, deploys the API and web showcase to Cloud Run, and smoke-tests both public URLs. Keep service-account keys out of GitHub.
 
-Configure these GitHub repository variables before enabling deployment:
+The repository's GitHub Actions variables and GCP identity are configured as follows:
 
-| Variable | Value for the inspected project |
+| Variable | Configured value |
 | --- | --- |
 | `GCP_PROJECT_ID` | `rize-final` |
 | `GCP_REGION` | `us-central1` |
-| `GCP_WORKLOAD_IDENTITY_PROVIDER` | Full resource name for a provider restricted to this repository's `main` branch (not yet created) |
-| `GCP_DEPLOYER_SERVICE_ACCOUNT` | Email for a dedicated deployment identity (not yet created) |
+| `GCP_WORKLOAD_IDENTITY_PROVIDER` | `projects/821238939914/locations/global/workloadIdentityPools/github-actions/providers/github` |
+| `GCP_DEPLOYER_SERVICE_ACCOUNT` | `github-actions-deployer@rize-final.iam.gserviceaccount.com` |
 | `GCP_RUNTIME_SERVICE_ACCOUNT` | `matroom-api@rize-final.iam.gserviceaccount.com` |
 | `GCS_BUCKET` | `rize-final-matroom-videos` |
 | `GCP_DATABASE_SECRET` | `matroom-database-url` |
 | `CLOUD_SQL_INSTANCE` | `rize-final:us-central1:rize-final-matroom-db` |
 
-Grant the deployer service account `roles/run.admin`, `roles/cloudbuild.builds.editor`, `roles/artifactregistry.writer`, and `roles/serviceusage.serviceUsageConsumer`; grant it `roles/iam.serviceAccountUser` on the runtime service account. Bind the GitHub Workload Identity principal to the deployer service account with `roles/iam.workloadIdentityUser`, restricted to this repository and the `refs/heads/main` ref. Grant the runtime service account `roles/secretmanager.secretAccessor` on the database secret and `roles/storage.objectAdmin` on the video bucket; enable `roles/cloudsql.client` if using Cloud SQL. Enable Cloud Run, Cloud Build, Artifact Registry, Secret Manager, IAM Credentials, and Cloud SQL Admin (when applicable) APIs in the project. Set up Workload Identity Federation to trust this repository and its `main` branch. The first successful `main` deployment publishes the actual service URL in the GitHub Actions run summary; the workflow fails its smoke test unless that URL returns a healthy API response.
+The WIF provider condition is restricted to `Zke23/Rize_Final` on `refs/heads/main`. The deployer service account has the Cloud Run, Cloud Build, Artifact Registry, and Service Usage roles required by the workflow, plus permission to act as the runtime service account. The runtime account has access to the database secret and video bucket. A successful `main` workflow run publishes both URLs in its summary.
 
-The existing Cloud Run API is <https://matroom-api-lfzccft6va-uc.a.run.app>; its `/api/health` endpoint returned a healthy response during this review. The verified project already has its Cloud Run service, PostgreSQL instance, database secret, and video bucket. The missing piece for automated GitHub deployment is Workload Identity Federation and the corresponding GitHub repository variables. The mobile app must use the API URL as `EXPO_PUBLIC_API_URL`.
+The Cloud Run API is <https://matroom-api-lfzccft6va-uc.a.run.app>; its `/api/health` endpoint reports PostgreSQL as healthy. The public web showcase is <https://matroom-web-821238939914.us-central1.run.app>. The API and web service each have separate URLs; the API root is not the app UI. The web service is manually deployed now; the updated workflow will automate its deployment after this workflow change reaches `main`.
 
 ### Configure video moderation and admin review
 
