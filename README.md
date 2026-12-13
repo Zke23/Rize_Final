@@ -12,8 +12,10 @@ Matroom is an active local-development prototype. The main account, video, and s
 - A vertical video feed with MP4/MOV uploads, captions, authenticated playback, and profile-owned video removal.
 - Per-account likes and dislikes, comments, and share counts. Commenters are labeled by school when available. The device share menu shares a caption and video ID.
 - A Community screen lets wrestlers find public profiles by school or weight class, follow or unfollow them, and see follower/following totals. Account email addresses are not exposed.
+- Users can block accounts from Community, clips, and comments. Blocking hides profiles and clips in both directions, prevents further interactions, removes mutual follows, and supports unblocking from Profile without notifying the blocked user.
 - A King of the Hill leaderboard. Each account has one nomination and can move it to another video. The owner earns one permanent badge the first time each distinct video reaches #1; accumulated badges appear on their profile. Three animated sample leaders appear until real nominations exist.
 - A daily top-three leaderboard for nominated videos uploaded during the current UTC day, with persistent in-app alerts when a clip enters the top three or first wins King of the Hill.
+- The navigation bar can be docked to the top, bottom, left, or right screen edge from Profile settings; the choice is saved on the device.
 - Video uploads are analyzed with Vertex AI Gemini before publishing. Clearly unrelated clips are rejected; uncertain clips and analysis failures remain private in an admin review queue.
 - Docker Compose services for the API, PostgreSQL, and Redis. Video files persist in the `videos_data` volume.
 - Video storage can use the local Docker volume for development or a Google Cloud Storage bucket for Cloud Run.

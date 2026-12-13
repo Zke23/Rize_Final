@@ -512,6 +512,220 @@ test("wrestlers can discover, follow, and unfollow other profiles", async () => 
   }
 });
 
+test("blocking hides each other's profiles and clips and can be reversed", async () => {
+  const blockerEmail = `ci-${randomUUID()}@example.com`;
+  const blockedEmail = `ci-${randomUUID()}@example.com`;
+  const ownerEmail = `ci-${randomUUID()}@example.com`;
+  const emails = [blockerEmail, blockedEmail, ownerEmail];
+  const password = "test-password-123";
+  const tokens = [];
+  const ids = [];
+  const videoIds = [randomUUID(), randomUUID(), randomUUID()];
+
+  try {
+    for (const email of emails) {
+      const registration = await fetch(`${baseUrl}/api/auth/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email, password }),
+      });
+      assert.equal(registration.status, 201);
+      tokens.push((await registration.json()).token);
+    }
+
+    for (const [index, token] of tokens.entries()) {
+      const profile = await fetch(`${baseUrl}/api/profile`, {
+        method: "PUT",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          weightClass: "125 lb",
+          school: `Block Test School ${index}`,
+          seasonRecord: "18-2",
+        }),
+      });
+      assert.equal(profile.status, 200);
+    }
+
+    for (const email of emails) {
+      const user = await database.query(
+        "SELECT id FROM app_users WHERE email = $1",
+        [email],
+      );
+      ids.push(user.rows[0].id);
+    }
+
+    for (const [index, videoId] of videoIds.entries()) {
+      await database.query(
+        `INSERT INTO videos (id, user_id, file_name, mime_type, caption)
+         VALUES ($1, $2, $3, 'video/mp4', $4)`,
+        [videoId, ids[index], `block-${videoId}.mp4`, `Block test clip ${index}`],
+      );
+    }
+
+    for (const [followerIndex, followedIndex] of [[0, 1], [1, 0]]) {
+      const follow = await fetch(
+        `${baseUrl}/api/wrestlers/${ids[followedIndex]}/follow`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${tokens[followerIndex]}` },
+        },
+      );
+      assert.equal(follow.status, 200);
+    }
+
+    await database.query(
+      `INSERT INTO video_comments (id, video_id, user_id, body)
+       VALUES ($1, $2, $3, 'Blocked comment')`,
+      [randomUUID(), videoIds[2], ids[1]],
+    );
+    await database.query(
+      `INSERT INTO in_app_notifications
+         (id, user_id, notification_type, video_id, video_caption, event_key)
+       VALUES ($1, $2, 'daily_top_three', $3, 'Blocked clip', 'block-test')`,
+      [randomUUID(), ids[0], videoIds[1]],
+    );
+
+    const block = await fetch(`${baseUrl}/api/blocks/${ids[1]}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${tokens[0]}` },
+    });
+    assert.equal(block.status, 201);
+    assert.deepEqual(await block.json(), { blocked: true });
+
+    const selfBlock = await fetch(`${baseUrl}/api/blocks/${ids[0]}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${tokens[0]}` },
+    });
+    assert.equal(selfBlock.status, 400);
+
+    const blockerHeaders = { authorization: `Bearer ${tokens[0]}` };
+    const blockedHeaders = { authorization: `Bearer ${tokens[1]}` };
+    const blockerWrestlers = await fetch(`${baseUrl}/api/wrestlers`, {
+      headers: blockerHeaders,
+    });
+    assert.equal(
+      (await blockerWrestlers.json()).wrestlers.some(
+        (wrestler) => wrestler.userId === ids[1],
+      ),
+      false,
+    );
+    const blockedWrestlers = await fetch(`${baseUrl}/api/wrestlers`, {
+      headers: blockedHeaders,
+    });
+    assert.equal(
+      (await blockedWrestlers.json()).wrestlers.some(
+        (wrestler) => wrestler.userId === ids[0],
+      ),
+      false,
+    );
+
+    const blockerFeed = await fetch(`${baseUrl}/api/videos`, {
+      headers: blockerHeaders,
+    });
+    assert.equal(
+      (await blockerFeed.json()).videos.some((video) => video.id === videoIds[1]),
+      false,
+    );
+    const blockedFeed = await fetch(`${baseUrl}/api/videos`, {
+      headers: blockedHeaders,
+    });
+    assert.equal(
+      (await blockedFeed.json()).videos.some((video) => video.id === videoIds[0]),
+      false,
+    );
+
+    const hiddenSocial = await fetch(
+      `${baseUrl}/api/videos/${videoIds[1]}/social`,
+      { headers: blockerHeaders },
+    );
+    assert.equal(hiddenSocial.status, 404);
+    const hiddenStream = await fetch(
+      `${baseUrl}/api/videos/${videoIds[1]}/stream`,
+      { headers: blockerHeaders },
+    );
+    assert.equal(hiddenStream.status, 404);
+    const hiddenNomination = await fetch(
+      `${baseUrl}/api/videos/${videoIds[0]}/nomination`,
+      { method: "PUT", headers: blockedHeaders },
+    );
+    assert.equal(hiddenNomination.status, 404);
+    const hiddenReaction = await fetch(
+      `${baseUrl}/api/videos/${videoIds[0]}/reaction`,
+      {
+        method: "PUT",
+        headers: {
+          ...blockedHeaders,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ reaction: "like" }),
+      },
+    );
+    assert.equal(hiddenReaction.status, 404);
+    const hiddenCommentSubmission = await fetch(
+      `${baseUrl}/api/videos/${videoIds[0]}/comments`,
+      {
+        method: "POST",
+        headers: {
+          ...blockedHeaders,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ text: "A blocked interaction" }),
+      },
+    );
+    assert.equal(hiddenCommentSubmission.status, 404);
+    const hiddenComment = await fetch(
+      `${baseUrl}/api/videos/${videoIds[2]}/comments`,
+      { headers: blockerHeaders },
+    );
+    assert.deepEqual((await hiddenComment.json()).comments, []);
+    const hiddenNotification = await fetch(`${baseUrl}/api/notifications`, {
+      headers: blockerHeaders,
+    });
+    assert.equal((await hiddenNotification.json()).unreadCount, 0);
+
+    const blockedUsers = await fetch(`${baseUrl}/api/blocks`, {
+      headers: blockerHeaders,
+    });
+    assert.equal((await blockedUsers.json()).users[0].userId, ids[1]);
+    const blockerProfile = await fetch(`${baseUrl}/api/profile`, {
+      headers: blockerHeaders,
+    });
+    const blockedProfile = await fetch(`${baseUrl}/api/profile`, {
+      headers: blockedHeaders,
+    });
+    assert.equal((await blockerProfile.json()).followingCount, 0);
+    assert.equal((await blockedProfile.json()).followingCount, 0);
+
+    const followWhileBlocked = await fetch(
+      `${baseUrl}/api/wrestlers/${ids[0]}/follow`,
+      { method: "POST", headers: blockedHeaders },
+    );
+    assert.equal(followWhileBlocked.status, 404);
+
+    const unblock = await fetch(`${baseUrl}/api/blocks/${ids[1]}`, {
+      method: "DELETE",
+      headers: blockerHeaders,
+    });
+    assert.equal(unblock.status, 204);
+    const visibleAfterUnblock = await fetch(`${baseUrl}/api/videos`, {
+      headers: blockerHeaders,
+    });
+    assert.equal(
+      (await visibleAfterUnblock.json()).videos.some(
+        (video) => video.id === videoIds[1],
+      ),
+      true,
+    );
+  } finally {
+    await database.query("DELETE FROM app_users WHERE email = ANY($1::text[])", [
+      emails,
+    ]);
+  }
+});
+
 test("rejects malformed registration credentials", async () => {
   const response = await fetch(`${baseUrl}/api/auth/register`, {
     method: "POST",

@@ -88,9 +88,17 @@ interface VideoRow {
 
 interface FeedVideoRow {
   id: string;
+  userId: string;
+  canBlock: boolean;
   caption: string;
   mimeType: string;
   createdAt: Date;
+}
+
+interface BlockedWrestlerRow {
+  userId: string;
+  school: string;
+  weightClass: string | null;
 }
 
 type VideoReaction = "like" | "dislike";
@@ -153,6 +161,8 @@ interface UnreadNotificationCountRow {
 
 interface VideoCommentRow {
   id: string;
+  userId: string;
+  canBlock: boolean;
   text: string;
   authorSchool: string;
   createdAt: Date;
@@ -174,6 +184,32 @@ function parseWrestlerId(value: unknown): string | null {
     /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
     ? value
     : null;
+}
+
+function noBlockBetween(viewerParameter: number, userIdExpression: string): string {
+  const viewerId = `$${viewerParameter}`;
+  return `NOT EXISTS (
+    SELECT 1
+    FROM user_blocks AS blocks
+    WHERE (blocks.blocker_id = ${viewerId} AND blocks.blocked_id = ${userIdExpression})
+       OR (blocks.blocker_id = ${userIdExpression} AND blocks.blocked_id = ${viewerId})
+  )`;
+}
+
+async function lockUserPair(
+  connection: DatabaseConnection,
+  firstUserId: string,
+  secondUserId: string,
+): Promise<boolean> {
+  const result = await connection.query<{ id: string }>(
+    `SELECT id
+     FROM app_users
+     WHERE id = ANY($1::uuid[])
+     ORDER BY id
+     FOR UPDATE`,
+    [[firstUserId, secondUserId]],
+  );
+  return result.rows.length === 2;
 }
 
 const requireAdministrator: RequestHandler = async (_request, response, next) => {
@@ -199,15 +235,27 @@ async function getVideoSocialStats(
 ): Promise<VideoSocialStats | null> {
   const result = await connection.query<VideoSocialStatsRow>(
     `SELECT
-       (SELECT COUNT(*) FROM video_reactions WHERE video_id = videos.id AND reaction = 'like') AS "likeCount",
-       (SELECT COUNT(*) FROM video_reactions WHERE video_id = videos.id AND reaction = 'dislike') AS "dislikeCount",
-       (SELECT COUNT(*) FROM video_nominations WHERE video_id = videos.id) AS "nominationCount",
-       (SELECT COUNT(*) FROM video_comments WHERE video_id = videos.id) AS "commentCount",
-       (SELECT COUNT(*) FROM video_shares WHERE video_id = videos.id) AS "shareCount",
+       (SELECT COUNT(*) FROM video_reactions AS reactions
+        WHERE reactions.video_id = videos.id AND reactions.reaction = 'like'
+          AND ${noBlockBetween(2, "reactions.user_id")}) AS "likeCount",
+       (SELECT COUNT(*) FROM video_reactions AS reactions
+        WHERE reactions.video_id = videos.id AND reactions.reaction = 'dislike'
+          AND ${noBlockBetween(2, "reactions.user_id")}) AS "dislikeCount",
+       (SELECT COUNT(*) FROM video_nominations AS nominations
+        WHERE nominations.video_id = videos.id
+          AND ${noBlockBetween(2, "nominations.user_id")}) AS "nominationCount",
+       (SELECT COUNT(*) FROM video_comments AS comments
+        WHERE comments.video_id = videos.id
+          AND ${noBlockBetween(2, "comments.user_id")}) AS "commentCount",
+       (SELECT COUNT(*) FROM video_shares AS shares
+        WHERE shares.video_id = videos.id
+          AND ${noBlockBetween(2, "shares.user_id")}) AS "shareCount",
        (SELECT reaction FROM video_reactions WHERE video_id = videos.id AND user_id = $2) AS "myReaction",
        (SELECT video_id FROM video_nominations WHERE user_id = $2) AS "myNomination"
      FROM videos
-     WHERE videos.id = $1 AND videos.moderation_status = 'approved'`,
+     WHERE videos.id = $1
+       AND videos.moderation_status = 'approved'
+       AND ${noBlockBetween(2, "videos.user_id")}`,
     [videoId, userId],
   );
   const stats = result.rows[0];
@@ -276,6 +324,7 @@ function isUniqueViolation(error: unknown): boolean {
 
 async function getDailyTopThree(
   connection: DatabaseConnection = database,
+  viewerId?: string,
 ): Promise<RankedVideo[]> {
   const result = await connection.query<RankedVideo>(`
     SELECT
@@ -284,16 +333,19 @@ async function getDailyTopThree(
       videos.caption,
       COUNT(video_nominations.user_id)::int AS "nominationCount"
     FROM videos
-    JOIN video_nominations ON video_nominations.video_id = videos.id
+    JOIN video_nominations
+      ON video_nominations.video_id = videos.id
+      AND ($1::uuid IS NULL OR ${noBlockBetween(1, "video_nominations.user_id")})
     WHERE videos.moderation_status = 'approved'
       AND videos.created_at >=
         date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
       AND videos.created_at <
         (date_trunc('day', NOW() AT TIME ZONE 'UTC') + INTERVAL '1 day') AT TIME ZONE 'UTC'
+      AND ($1::uuid IS NULL OR ${noBlockBetween(1, "videos.user_id")})
     GROUP BY videos.id
     ORDER BY COUNT(video_nominations.user_id) DESC, videos.created_at DESC, videos.id DESC
     LIMIT 3
-  `);
+  `, [viewerId ?? null]);
   return result.rows;
 }
 
@@ -394,7 +446,8 @@ async function getWrestlerSummary(
          WHERE follower_id = $2 AND followed_id = profiles.user_id
        ) AS "isFollowing"
      FROM wrestler_profiles AS profiles
-     WHERE profiles.user_id = $1`,
+     WHERE profiles.user_id = $1
+       AND ${noBlockBetween(2, "profiles.user_id")}`,
     [wrestlerId, viewerId],
   );
   return result.rows[0] ?? null;
@@ -633,6 +686,126 @@ app.put("/api/profile", requireAuthentication, async (request, response, next) =
   }
 });
 
+app.get("/api/blocks", requireAuthentication, async (_request, response, next) => {
+  try {
+    const result = await database.query<BlockedWrestlerRow>(
+      `SELECT
+         user_blocks.blocked_id AS "userId",
+         COALESCE(wrestler_profiles.school, 'Matroom user') AS school,
+         wrestler_profiles.weight_class AS "weightClass"
+       FROM user_blocks
+       LEFT JOIN wrestler_profiles ON wrestler_profiles.user_id = user_blocks.blocked_id
+       WHERE user_blocks.blocker_id = $1
+       ORDER BY LOWER(COALESCE(wrestler_profiles.school, 'Matroom user')),
+         user_blocks.blocked_id`,
+      [response.locals.userId],
+    );
+    response.json({ users: result.rows });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post(
+  "/api/blocks/:id",
+  requireAuthentication,
+  async (request, response, next) => {
+    const blockedId = parseWrestlerId(request.params.id);
+    if (!blockedId) {
+      response.status(404).json({ error: "Wrestler not found." });
+      return;
+    }
+
+    const blockerId: string = response.locals.userId;
+    if (blockedId === blockerId) {
+      response.status(400).json({ error: "You cannot block yourself." });
+      return;
+    }
+
+    let client: PoolClient | null = null;
+    let transactionOpen = false;
+    try {
+      client = await database.connect();
+      await client.query("BEGIN");
+      transactionOpen = true;
+      if (!(await lockUserPair(client, blockerId, blockedId))) {
+        await client.query("ROLLBACK");
+        transactionOpen = false;
+        response.status(404).json({ error: "Wrestler not found." });
+        return;
+      }
+
+      await client.query(
+        `INSERT INTO user_blocks (blocker_id, blocked_id)
+         VALUES ($1, $2)
+         ON CONFLICT (blocker_id, blocked_id) DO NOTHING`,
+        [blockerId, blockedId],
+      );
+      await client.query(
+        `DELETE FROM wrestler_follows
+         WHERE (follower_id = $1 AND followed_id = $2)
+            OR (follower_id = $2 AND followed_id = $1)`,
+        [blockerId, blockedId],
+      );
+      await client.query("COMMIT");
+      transactionOpen = false;
+      response.status(201).json({ blocked: true });
+    } catch (error) {
+      if (client && transactionOpen) {
+        try {
+          await client.query("ROLLBACK");
+        } catch (rollbackError) {
+          console.error("Failed to roll back a user block:", rollbackError);
+        }
+      }
+      next(error);
+    } finally {
+      client?.release();
+    }
+  },
+);
+
+app.delete(
+  "/api/blocks/:id",
+  requireAuthentication,
+  async (request, response, next) => {
+    const blockedId = parseWrestlerId(request.params.id);
+    if (!blockedId) {
+      response.status(404).json({ error: "Wrestler not found." });
+      return;
+    }
+
+    let client: PoolClient | null = null;
+    let transactionOpen = false;
+    try {
+      client = await database.connect();
+      await client.query("BEGIN");
+      transactionOpen = true;
+      const blockerId: string = response.locals.userId;
+      if (await lockUserPair(client, blockerId, blockedId)) {
+        await client.query(
+          "DELETE FROM user_blocks WHERE blocker_id = $1 AND blocked_id = $2",
+          [blockerId, blockedId],
+        );
+      }
+      await client.query("COMMIT");
+      transactionOpen = false;
+      response.status(204).end();
+    } catch (error) {
+      if (client && transactionOpen) {
+        try {
+          await client.query("ROLLBACK");
+        } catch (rollbackError) {
+          console.error("Failed to roll back a user unblock:", rollbackError);
+        }
+      }
+      next(error);
+    } finally {
+      client?.release();
+    }
+  },
+);
+
 app.get("/api/wrestlers", requireAuthentication, async (request, response, next) => {
   const search = request.query.search ?? "";
   if (typeof search !== "string" || search.length > 100) {
@@ -657,6 +830,7 @@ app.get("/api/wrestlers", requireAuthentication, async (request, response, next)
          ) AS "isFollowing"
        FROM wrestler_profiles AS profiles
        WHERE profiles.user_id <> $1
+         AND ${noBlockBetween(1, "profiles.user_id")}
          AND (
            $2 = ''
            OR profiles.school ILIKE '%' || $2 || '%'
@@ -686,14 +860,64 @@ app.post("/api/wrestlers/:id/follow", requireAuthentication, async (request, res
       return;
     }
 
-    await database.query(
-      `INSERT INTO wrestler_follows (follower_id, followed_id)
-       SELECT $1, user_id
-       FROM wrestler_profiles
-       WHERE user_id = $2
-       ON CONFLICT (follower_id, followed_id) DO NOTHING`,
-      [viewerId, wrestlerId],
-    );
+    const client = await database.connect();
+    let transactionOpen = false;
+    try {
+      await client.query("BEGIN");
+      transactionOpen = true;
+      if (!(await lockUserPair(client, viewerId, wrestlerId))) {
+        await client.query("ROLLBACK");
+        transactionOpen = false;
+        response.status(404).json({ error: "Wrestler not found." });
+        return;
+      }
+
+      const block = await client.query(
+        `SELECT 1
+         FROM user_blocks
+         WHERE (blocker_id = $1 AND blocked_id = $2)
+            OR (blocker_id = $2 AND blocked_id = $1)`,
+        [viewerId, wrestlerId],
+      );
+      if (block.rowCount !== 0) {
+        await client.query("ROLLBACK");
+        transactionOpen = false;
+        response.status(404).json({ error: "Wrestler not found." });
+        return;
+      }
+
+      const targetProfile = await client.query(
+        "SELECT 1 FROM wrestler_profiles WHERE user_id = $1",
+        [wrestlerId],
+      );
+      if (targetProfile.rowCount === 0) {
+        await client.query("ROLLBACK");
+        transactionOpen = false;
+        response.status(404).json({ error: "Wrestler not found." });
+        return;
+      }
+
+      await client.query(
+        `INSERT INTO wrestler_follows (follower_id, followed_id)
+         VALUES ($1, $2)
+         ON CONFLICT (follower_id, followed_id) DO NOTHING`,
+        [viewerId, wrestlerId],
+      );
+      await client.query("COMMIT");
+      transactionOpen = false;
+    } catch (error) {
+      if (transactionOpen) {
+        try {
+          await client.query("ROLLBACK");
+        } catch (rollbackError) {
+          console.error("Failed to roll back a wrestler follow:", rollbackError);
+        }
+      }
+      throw error;
+    } finally {
+      client.release();
+    }
+
     const wrestler = await getWrestlerSummary(wrestlerId, viewerId);
     if (!wrestler) {
       response.status(404).json({ error: "Wrestler not found." });
@@ -749,22 +973,29 @@ app.get("/api/notifications", requireAuthentication, async (_request, response, 
     const [notifications, unreadCount] = await Promise.all([
       database.query<NotificationRow>(
         `SELECT
-           id,
-           notification_type AS "type",
-           video_id AS "videoId",
-           video_caption AS "videoCaption",
-           created_at AS "createdAt",
-           read_at AS "readAt"
+             in_app_notifications.id,
+             in_app_notifications.notification_type AS "type",
+             in_app_notifications.video_id AS "videoId",
+             in_app_notifications.video_caption AS "videoCaption",
+             in_app_notifications.created_at AS "createdAt",
+             in_app_notifications.read_at AS "readAt"
          FROM in_app_notifications
-         WHERE user_id = $1
-         ORDER BY created_at DESC, id DESC
+           LEFT JOIN videos AS notification_video
+             ON notification_video.id = in_app_notifications.video_id
+           WHERE in_app_notifications.user_id = $1
+             AND ${noBlockBetween(1, "notification_video.user_id")}
+           ORDER BY in_app_notifications.created_at DESC, in_app_notifications.id DESC
          LIMIT 50`,
         [userId],
       ),
       database.query<UnreadNotificationCountRow>(
         `SELECT COUNT(*)::int AS "unreadCount"
-         FROM in_app_notifications
-         WHERE user_id = $1 AND read_at IS NULL`,
+        FROM in_app_notifications
+        LEFT JOIN videos AS notification_video
+          ON notification_video.id = in_app_notifications.video_id
+        WHERE in_app_notifications.user_id = $1
+          AND in_app_notifications.read_at IS NULL
+          AND ${noBlockBetween(1, "notification_video.user_id")}`,
         [userId],
       ),
     ]);
@@ -801,17 +1032,21 @@ app.get("/api/videos", requireAuthentication, async (request, response, next) =>
   }
 
   try {
+    const userId: string = response.locals.userId;
     const result = await database.query<FeedVideoRow>(
       `SELECT
          videos.id,
+         videos.user_id AS "userId",
+         (videos.user_id <> $1) AS "canBlock",
          videos.caption,
          videos.mime_type AS "mimeType",
          videos.created_at AS "createdAt"
        FROM videos
        WHERE videos.moderation_status = 'approved'
+         AND ${noBlockBetween(1, "videos.user_id")}
        ORDER BY videos.created_at DESC, videos.id DESC
-       LIMIT 21 OFFSET $1`,
-      [offset],
+       LIMIT 21 OFFSET $2`,
+      [userId, offset],
     );
     const hasMore = result.rows.length > 20;
     const videos = result.rows.slice(0, 20).map((video) => ({
@@ -827,17 +1062,22 @@ app.get("/api/videos", requireAuthentication, async (request, response, next) =>
 app.get("/api/videos/king-of-the-hill", requireAuthentication, async (_request, response, next) => {
   try {
     await awardCurrentKingOfHillLeader();
+    const userId: string = response.locals.userId;
     const result = await database.query<KingOfHillVideoRow>(
       `SELECT
          videos.id,
          videos.caption,
          COUNT(video_nominations.user_id)::int AS "nominationCount"
        FROM videos
-       JOIN video_nominations ON video_nominations.video_id = videos.id
+       JOIN video_nominations
+         ON video_nominations.video_id = videos.id
+         AND ${noBlockBetween(1, "video_nominations.user_id")}
        WHERE videos.moderation_status = 'approved'
+         AND ${noBlockBetween(1, "videos.user_id")}
        GROUP BY videos.id
        ORDER BY COUNT(video_nominations.user_id) DESC, videos.created_at DESC, videos.id DESC
        LIMIT 3`,
+      [userId],
     );
     response.json({ videos: result.rows });
   } catch (error) {
@@ -847,7 +1087,7 @@ app.get("/api/videos/king-of-the-hill", requireAuthentication, async (_request, 
 
 app.get("/api/videos/daily-leaderboard", requireAuthentication, async (_request, response, next) => {
   try {
-    const videos = await getDailyTopThree();
+    const videos = await getDailyTopThree(database, response.locals.userId);
     response.json({
       videos: videos.map(({ id, caption, nominationCount }) => ({
         id,
@@ -897,7 +1137,9 @@ app.put("/api/videos/:id/nomination", requireAuthentication, async (request, res
       `INSERT INTO video_nominations (user_id, video_id)
        SELECT $1, videos.id
        FROM videos
-       WHERE videos.id = $2 AND videos.moderation_status = 'approved'
+       WHERE videos.id = $2
+         AND videos.moderation_status = 'approved'
+         AND ${noBlockBetween(1, "videos.user_id")}
        ON CONFLICT (user_id) DO UPDATE SET
          video_id = EXCLUDED.video_id,
          updated_at = NOW()
@@ -951,16 +1193,20 @@ app.put("/api/videos/:id/reaction", requireAuthentication, async (request, respo
   }
 
   try {
+    const userId: string = response.locals.userId;
     const video = await database.query(
-      "SELECT 1 FROM videos WHERE id = $1 AND moderation_status = 'approved'",
-      [videoId],
+      `SELECT 1
+       FROM videos
+       WHERE id = $1
+         AND moderation_status = 'approved'
+         AND ${noBlockBetween(2, "videos.user_id")}`,
+      [videoId, userId],
     );
     if (video.rowCount === 0) {
       response.status(404).json({ error: "Video not found." });
       return;
     }
 
-    const userId: string = response.locals.userId;
     if (reaction === null) {
       await database.query(
         "DELETE FROM video_reactions WHERE video_id = $1 AND user_id = $2",
@@ -996,9 +1242,14 @@ app.get("/api/videos/:id/comments", requireAuthentication, async (request, respo
   }
 
   try {
+    const userId: string = response.locals.userId;
     const video = await database.query(
-      "SELECT 1 FROM videos WHERE id = $1 AND moderation_status = 'approved'",
-      [videoId],
+      `SELECT 1
+       FROM videos
+       WHERE id = $1
+         AND moderation_status = 'approved'
+         AND ${noBlockBetween(2, "videos.user_id")}`,
+      [videoId, userId],
     );
     if (video.rowCount === 0) {
       response.status(404).json({ error: "Video not found." });
@@ -1008,15 +1259,18 @@ app.get("/api/videos/:id/comments", requireAuthentication, async (request, respo
     const result = await database.query<VideoCommentRow>(
       `SELECT
          comments.id,
+         comments.user_id AS "userId",
+         (comments.user_id <> $2) AS "canBlock",
          comments.body AS "text",
          COALESCE(wrestler_profiles.school, 'Matroom wrestler') AS "authorSchool",
          comments.created_at AS "createdAt"
        FROM video_comments AS comments
        LEFT JOIN wrestler_profiles ON wrestler_profiles.user_id = comments.user_id
        WHERE comments.video_id = $1
+         AND ${noBlockBetween(2, "comments.user_id")}
        ORDER BY comments.created_at DESC
        LIMIT 100`,
-      [videoId],
+      [videoId, userId],
     );
     response.json({ comments: result.rows.reverse() });
   } catch (error) {
@@ -1046,17 +1300,21 @@ app.post("/api/videos/:id/comments", requireAuthentication, async (request, resp
          INSERT INTO video_comments (id, video_id, user_id, body)
          SELECT $1, videos.id, $3, $4
          FROM videos
-         WHERE videos.id = $2 AND videos.moderation_status = 'approved'
+         WHERE videos.id = $2
+           AND videos.moderation_status = 'approved'
+           AND ${noBlockBetween(3, "videos.user_id")}
          RETURNING id, user_id, body, created_at
        )
        SELECT
          inserted.id,
+         inserted.user_id AS "userId",
+         (inserted.user_id <> $5) AS "canBlock",
          inserted.body AS "text",
          COALESCE(wrestler_profiles.school, 'Matroom wrestler') AS "authorSchool",
          inserted.created_at AS "createdAt"
        FROM inserted
        LEFT JOIN wrestler_profiles ON wrestler_profiles.user_id = inserted.user_id`,
-      [randomUUID(), videoId, response.locals.userId, text],
+      [randomUUID(), videoId, response.locals.userId, text, response.locals.userId],
     );
     const comment = result.rows[0];
     if (!comment) {
@@ -1081,7 +1339,9 @@ app.post("/api/videos/:id/shares", requireAuthentication, async (request, respon
       `INSERT INTO video_shares (id, video_id, user_id)
        SELECT $1, videos.id, $3
        FROM videos
-       WHERE videos.id = $2 AND videos.moderation_status = 'approved'
+       WHERE videos.id = $2
+         AND videos.moderation_status = 'approved'
+         AND ${noBlockBetween(3, "videos.user_id")}
        RETURNING id`,
       [randomUUID(), videoId, response.locals.userId],
     );
@@ -1267,7 +1527,10 @@ app.get("/api/videos/:id/stream", requireAuthentication, async (request, respons
        FROM videos
        WHERE id = $1
          AND (
-           moderation_status = 'approved'
+           (
+             moderation_status = 'approved'
+             AND ${noBlockBetween(2, "videos.user_id")}
+           )
            OR (moderation_status = 'pending_review' AND user_id = $2)
            OR EXISTS (SELECT 1 FROM app_users WHERE id = $2 AND is_admin)
          )`,

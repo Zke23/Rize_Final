@@ -43,6 +43,17 @@ export async function initializeSchema(): Promise<void> {
     CREATE INDEX IF NOT EXISTS wrestler_follows_followed_id_idx
       ON wrestler_follows(followed_id);
 
+    CREATE TABLE IF NOT EXISTS user_blocks (
+      blocker_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+      blocked_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (blocker_id, blocked_id),
+      CHECK (blocker_id <> blocked_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS user_blocks_blocked_id_idx
+      ON user_blocks(blocked_id);
+
     CREATE TABLE IF NOT EXISTS videos (
       id UUID PRIMARY KEY,
       user_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,

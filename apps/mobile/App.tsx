@@ -17,8 +17,10 @@ import ModerationScreen from "./ModerationScreen";
 import VideoFeedScreen from "./VideoFeedScreen";
 
 const sessionStorageKey = "matroom.session";
+const navigationDockStorageKey = "matroom.navigation-dock";
 
 type AuthMode = "register" | "login";
+type NavigationDock = "top" | "bottom" | "left" | "right";
 type MainTab =
   | "feed"
   | "community"
@@ -26,6 +28,22 @@ type MainTab =
   | "moderation"
   | "messages"
   | "profile";
+
+const navigationDockOptions: { value: NavigationDock; label: string }[] = [
+  { value: "top", label: "Top" },
+  { value: "bottom", label: "Bottom" },
+  { value: "left", label: "Left" },
+  { value: "right", label: "Right" },
+];
+
+function isNavigationDock(value: string): value is NavigationDock {
+  return (
+    value === "top" ||
+    value === "bottom" ||
+    value === "left" ||
+    value === "right"
+  );
+}
 
 interface Profile {
   weightClass: string;
@@ -49,6 +67,12 @@ interface WrestlerSummary {
   followerCount: number;
   followingCount: number;
   isFollowing: boolean;
+}
+
+interface BlockedWrestler {
+  userId: string;
+  school: string;
+  weightClass: string | null;
 }
 
 interface SessionResponse {
@@ -208,6 +232,27 @@ function parseWrestlers(value: unknown): WrestlerSummary[] {
   return value.wrestlers.map(parseWrestlerSummary);
 }
 
+function parseBlockedWrestlers(value: unknown): BlockedWrestler[] {
+  if (!isRecord(value) || !Array.isArray(value.users)) {
+    throw new Error("The API returned an invalid blocked-user list.");
+  }
+  return value.users.map((user): BlockedWrestler => {
+    if (
+      !isRecord(user) ||
+      typeof user.userId !== "string" ||
+      typeof user.school !== "string" ||
+      (user.weightClass !== null && typeof user.weightClass !== "string")
+    ) {
+      throw new Error("The API returned an invalid blocked user.");
+    }
+    return {
+      userId: user.userId,
+      school: user.school,
+      weightClass: user.weightClass,
+    };
+  });
+}
+
 function parseWrestlerFollowResponse(value: unknown): WrestlerSummary {
   if (!isRecord(value) || !("wrestler" in value)) {
     throw new Error("The API returned an invalid follow response.");
@@ -244,6 +289,11 @@ export default function App() {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [sessionToken, setSessionToken] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<MainTab>("feed");
+  const [navigationDock, setNavigationDock] =
+    useState<NavigationDock>("bottom");
+  const [navigationDockError, setNavigationDockError] = useState("");
+  const [navigationDockNotice, setNavigationDockNotice] = useState("");
+  const [isSavingNavigationDock, setIsSavingNavigationDock] = useState(false);
   const [notificationUnreadCount, setNotificationUnreadCount] = useState(0);
   const [isAdmin, setIsAdmin] = useState(false);
   const [profile, setProfile] = useState<Profile>({
@@ -292,6 +342,29 @@ export default function App() {
     let active = true;
     const restoreSession = async (): Promise<void> => {
       try {
+        try {
+          const savedDock = await SecureStore.getItemAsync(
+            navigationDockStorageKey,
+          );
+          if (active && savedDock !== null) {
+            if (isNavigationDock(savedDock)) {
+              setNavigationDock(savedDock);
+            } else {
+              setNavigationDockError(
+                "The saved navigation position is invalid. Choose a new position in your profile.",
+              );
+            }
+          }
+        } catch (restoreError) {
+          if (active) {
+            setNavigationDockError(
+              `Could not load the saved navigation position: ${errorMessage(restoreError)}`,
+            );
+          }
+        }
+        if (!active) {
+          return;
+        }
         const token = await SecureStore.getItemAsync(sessionStorageKey);
         if (!active) {
           return;
@@ -425,6 +498,23 @@ export default function App() {
     setProfile((currentProfile) => ({ ...currentProfile, [field]: value }));
   }
 
+  async function saveNavigationDock(dock: NavigationDock): Promise<void> {
+    setNavigationDockError("");
+    setNavigationDockNotice("");
+    setIsSavingNavigationDock(true);
+    try {
+      await SecureStore.setItemAsync(navigationDockStorageKey, dock);
+      setNavigationDock(dock);
+      setNavigationDockNotice(`Navigation moved to the ${dock} edge.`);
+    } catch (saveError) {
+      setNavigationDockError(
+        `Could not save the navigation position: ${errorMessage(saveError)}`,
+      );
+    } finally {
+      setIsSavingNavigationDock(false);
+    }
+  }
+
   return (
     <SafeAreaView style={styles.screen}>
       <StatusBar style="light" />
@@ -457,7 +547,22 @@ export default function App() {
           </View>
         </ScrollView>
       ) : sessionToken ? (
-        <View style={styles.dashboard}>
+        <View
+          style={[
+            styles.dashboard,
+            (navigationDock === "left" || navigationDock === "right") &&
+              styles.dashboardHorizontal,
+          ]}
+        >
+          {navigationDock === "top" || navigationDock === "left" ? (
+            <BottomNavigation
+              activeTab={activeTab}
+              dock={navigationDock}
+              isAdmin={isAdmin}
+              unreadCount={notificationUnreadCount}
+              onChange={setActiveTab}
+            />
+          ) : null}
           <View style={styles.dashboardContent}>
             {activeTab === "feed" ? (
               <VideoFeedScreen token={sessionToken} />
@@ -483,18 +588,26 @@ export default function App() {
                 isBusy={isBusy}
                 error={error}
                 notice={notice}
+                navigationDock={navigationDock}
+                navigationDockError={navigationDockError}
+                navigationDockNotice={navigationDockNotice}
+                isSavingNavigationDock={isSavingNavigationDock}
                 onUpdate={updateProfile}
                 onSave={() => void saveProfile()}
+                onChangeNavigationDock={saveNavigationDock}
                 onSignOut={() => void signOut()}
               />
             )}
           </View>
-          <BottomNavigation
-            activeTab={activeTab}
-            isAdmin={isAdmin}
-            unreadCount={notificationUnreadCount}
-            onChange={setActiveTab}
-          />
+          {navigationDock === "bottom" || navigationDock === "right" ? (
+            <BottomNavigation
+              activeTab={activeTab}
+              dock={navigationDock}
+              isAdmin={isAdmin}
+              unreadCount={notificationUnreadCount}
+              onChange={setActiveTab}
+            />
+          ) : null}
         </View>
       ) : (
         <ScrollView
@@ -593,8 +706,13 @@ interface ProfileScreenProps {
   isBusy: boolean;
   error: string;
   notice: string;
+  navigationDock: NavigationDock;
+  navigationDockError: string;
+  navigationDockNotice: string;
+  isSavingNavigationDock: boolean;
   onUpdate: (field: keyof Profile, value: string) => void;
   onSave: () => void;
+  onChangeNavigationDock: (dock: NavigationDock) => Promise<void>;
   onSignOut: () => void;
 }
 
@@ -608,8 +726,13 @@ function ProfileScreen({
   isBusy,
   error,
   notice,
+  navigationDock,
+  navigationDockError,
+  navigationDockNotice,
+  isSavingNavigationDock,
   onUpdate,
   onSave,
+  onChangeNavigationDock,
   onSignOut,
 }: ProfileScreenProps) {
   const [videos, setVideos] = useState<ProfileVideo[]>([]);
@@ -743,6 +866,14 @@ function ProfileScreen({
           <Text style={styles.secondaryButtonText}>Sign out</Text>
         </Pressable>
       </View>
+      <NavigationDockSettings
+        selectedDock={navigationDock}
+        error={navigationDockError}
+        notice={navigationDockNotice}
+        isSaving={isSavingNavigationDock}
+        onChange={onChangeNavigationDock}
+      />
+      <BlockedUsersSection token={token} />
       <View style={styles.card}>
         <Text style={styles.eyebrow}>YOUR VIDEOS</Text>
         <Text style={styles.title}>Uploads</Text>
@@ -797,11 +928,112 @@ function ProfileScreen({
   );
 }
 
+function BlockedUsersSection({ token }: { token: string }) {
+  const [users, setUsers] = useState<BlockedWrestler[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [updatingUserId, setUpdatingUserId] = useState<string | null>(null);
+
+  const loadBlockedUsers = useCallback(async (): Promise<void> => {
+    setIsLoading(true);
+    setError("");
+    try {
+      setUsers(
+        parseBlockedWrestlers(await apiRequest("/api/blocks", { token })),
+      );
+    } catch (loadError) {
+      setError(errorMessage(loadError));
+    } finally {
+      setIsLoading(false);
+    }
+  }, [token]);
+
+  useEffect(() => {
+    void loadBlockedUsers();
+  }, [loadBlockedUsers]);
+
+  async function unblockUser(user: BlockedWrestler): Promise<void> {
+    setUpdatingUserId(user.userId);
+    setError("");
+    try {
+      await apiRequest(`/api/blocks/${encodeURIComponent(user.userId)}`, {
+        token,
+        method: "DELETE",
+      });
+      setUsers((currentUsers) =>
+        currentUsers.filter((currentUser) => currentUser.userId !== user.userId),
+      );
+    } catch (unblockError) {
+      setError(errorMessage(unblockError));
+    } finally {
+      setUpdatingUserId(null);
+    }
+  }
+
+  return (
+    <View style={styles.card}>
+      <Text style={styles.eyebrow}>SAFETY</Text>
+      <Text style={styles.title}>Blocked users</Text>
+      <Text style={styles.description}>
+        Blocking hides each other’s profiles and clips and removes follows.
+      </Text>
+      {isLoading ? (
+        <ActivityIndicator color="#f3a64a" />
+      ) : error ? (
+        <>
+          <Text style={styles.error}>{error}</Text>
+          <ActionButton
+            label="Retry"
+            disabled={updatingUserId !== null}
+            onPress={() => void loadBlockedUsers()}
+          />
+        </>
+      ) : users.length === 0 ? (
+        <Text style={styles.description}>You haven’t blocked anyone.</Text>
+      ) : (
+        <View style={styles.blockedUserList}>
+          {users.map((user) => (
+            <View key={user.userId} style={styles.blockedUserRow}>
+              <View style={styles.communityWrestlerDetails}>
+                <Text style={styles.communityWrestlerSchool}>
+                  {user.school === "Matroom user"
+                    ? `Matroom user · ${user.userId.slice(0, 8)}`
+                    : user.school}
+                </Text>
+                {user.weightClass ? (
+                  <Text style={styles.communityWrestlerMeta}>
+                    {user.weightClass}
+                  </Text>
+                ) : null}
+              </View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Unblock ${user.school}`}
+                disabled={updatingUserId !== null}
+                onPress={() => void unblockUser(user)}
+                style={[
+                  styles.unblockButton,
+                  updatingUserId !== null && styles.disabledButton,
+                ]}
+              >
+                <Text style={styles.unblockButtonText}>
+                  {updatingUserId === user.userId ? "..." : "Unblock"}
+                </Text>
+              </Pressable>
+            </View>
+          ))}
+        </View>
+      )}
+    </View>
+  );
+}
+
 function CommunityScreen({ token }: { token: string }) {
   const [search, setSearch] = useState("");
   const [wrestlers, setWrestlers] = useState<WrestlerSummary[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [updatingWrestlerId, setUpdatingWrestlerId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -837,6 +1069,7 @@ function CommunityScreen({ token }: { token: string }) {
 
   async function toggleFollow(wrestler: WrestlerSummary): Promise<void> {
     setError("");
+    setNotice("");
     setUpdatingWrestlerId(wrestler.userId);
     try {
       const result = await apiRequest(
@@ -859,6 +1092,46 @@ function CommunityScreen({ token }: { token: string }) {
     } finally {
       setUpdatingWrestlerId(null);
     }
+  }
+
+  async function blockWrestler(wrestler: WrestlerSummary): Promise<void> {
+    setError("");
+    setNotice("");
+    setUpdatingWrestlerId(wrestler.userId);
+    try {
+      const result = await apiRequest(
+        `/api/blocks/${encodeURIComponent(wrestler.userId)}`,
+        { token, method: "POST" },
+      );
+      if (!isRecord(result) || result.blocked !== true) {
+        throw new Error("The API returned an invalid block response.");
+      }
+      setWrestlers((currentWrestlers) =>
+        currentWrestlers.filter(
+          (currentWrestler) => currentWrestler.userId !== wrestler.userId,
+        ),
+      );
+      setNotice("User blocked. You can unblock them from your profile.");
+    } catch (blockError) {
+      setError(errorMessage(blockError));
+    } finally {
+      setUpdatingWrestlerId(null);
+    }
+  }
+
+  function confirmBlock(wrestler: WrestlerSummary): void {
+    Alert.alert(
+      "Block this wrestler?",
+      "You won’t see each other’s profiles or clips, and follows will be removed. They won’t be notified.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Block",
+          style: "destructive",
+          onPress: () => void blockWrestler(wrestler),
+        },
+      ],
+    );
   }
 
   return (
@@ -886,6 +1159,7 @@ function CommunityScreen({ token }: { token: string }) {
         />
       </View>
       {error ? <Text style={styles.error}>{error}</Text> : null}
+      {notice ? <Text style={styles.notice}>{notice}</Text> : null}
       {isLoading && wrestlers.length === 0 ? (
         <ActivityIndicator color="#f3a64a" />
       ) : wrestlers.length === 0 ? (
@@ -905,30 +1179,44 @@ function CommunityScreen({ token }: { token: string }) {
                   {wrestler.followerCount} followers · following {wrestler.followingCount}
                 </Text>
               </View>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`${wrestler.isFollowing ? "Unfollow" : "Follow"} ${wrestler.school}`}
-                disabled={updatingWrestlerId !== null}
-                onPress={() => void toggleFollow(wrestler)}
-                style={[
-                  styles.followButton,
-                  wrestler.isFollowing && styles.followingButton,
-                  updatingWrestlerId !== null && styles.disabledButton,
-                ]}
-              >
-                <Text
+              <View style={styles.communityActions}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`${wrestler.isFollowing ? "Unfollow" : "Follow"} ${wrestler.school}`}
+                  disabled={updatingWrestlerId !== null}
+                  onPress={() => void toggleFollow(wrestler)}
                   style={[
-                    styles.followButtonText,
-                    wrestler.isFollowing && styles.followingButtonText,
+                    styles.followButton,
+                    wrestler.isFollowing && styles.followingButton,
+                    updatingWrestlerId !== null && styles.disabledButton,
                   ]}
                 >
-                  {updatingWrestlerId === wrestler.userId
-                    ? "..."
-                    : wrestler.isFollowing
-                      ? "Following"
-                      : "Follow"}
-                </Text>
-              </Pressable>
+                  <Text
+                    style={[
+                      styles.followButtonText,
+                      wrestler.isFollowing && styles.followingButtonText,
+                    ]}
+                  >
+                    {updatingWrestlerId === wrestler.userId
+                      ? "..."
+                      : wrestler.isFollowing
+                        ? "Following"
+                        : "Follow"}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Block ${wrestler.school}`}
+                  disabled={updatingWrestlerId !== null}
+                  onPress={() => confirmBlock(wrestler)}
+                  style={[
+                    styles.communityBlockButton,
+                    updatingWrestlerId !== null && styles.disabledButton,
+                  ]}
+                >
+                  <Text style={styles.communityBlockButtonText}>Block</Text>
+                </Pressable>
+              </View>
             </View>
           ))}
         </View>
@@ -1069,6 +1357,7 @@ function MessagesScreen() {
 
 interface BottomNavigationProps {
   activeTab: MainTab;
+  dock: NavigationDock;
   isAdmin: boolean;
   unreadCount: number;
   onChange: (tab: MainTab) => void;
@@ -1076,10 +1365,12 @@ interface BottomNavigationProps {
 
 function BottomNavigation({
   activeTab,
+  dock,
   isAdmin,
   unreadCount,
   onChange,
 }: BottomNavigationProps) {
+  const isVertical = dock === "left" || dock === "right";
   const tabs: { id: MainTab; label: string }[] = [
     { id: "feed", label: "Feed" },
     { id: "community", label: "Community" },
@@ -1093,18 +1384,30 @@ function BottomNavigation({
   ];
 
   return (
-    <View style={styles.bottomNavigation}>
+    <View
+      style={[
+        styles.bottomNavigation,
+        isVertical && styles.verticalNavigation,
+        dock === "top" && styles.topNavigation,
+        dock === "left" && styles.leftNavigation,
+        dock === "right" && styles.rightNavigation,
+      ]}
+    >
       {tabs.map((tab) => (
         <Pressable
           key={tab.id}
           accessibilityRole="button"
           accessibilityState={{ selected: activeTab === tab.id }}
           onPress={() => onChange(tab.id)}
-          style={styles.navigationButton}
+          style={[
+            styles.navigationButton,
+            isVertical && styles.verticalNavigationButton,
+          ]}
         >
           <Text
             style={[
               styles.navigationLabel,
+              isVertical && styles.verticalNavigationLabel,
               activeTab === tab.id && styles.navigationLabelActive,
             ]}
           >
@@ -1112,6 +1415,63 @@ function BottomNavigation({
           </Text>
         </Pressable>
       ))}
+    </View>
+  );
+}
+
+interface NavigationDockSettingsProps {
+  selectedDock: NavigationDock;
+  error: string;
+  notice: string;
+  isSaving: boolean;
+  onChange: (dock: NavigationDock) => Promise<void>;
+}
+
+function NavigationDockSettings({
+  selectedDock,
+  error,
+  notice,
+  isSaving,
+  onChange,
+}: NavigationDockSettingsProps) {
+  return (
+    <View style={styles.card}>
+      <Text style={styles.eyebrow}>UI SETTINGS</Text>
+      <Text style={styles.title}>Navigation position</Text>
+      <Text style={styles.description}>
+        Choose which edge of your screen holds the navigation bar.
+      </Text>
+      <View style={styles.navigationDockOptions}>
+        {navigationDockOptions.map((option) => {
+          const isSelected = selectedDock === option.value;
+          return (
+            <Pressable
+              key={option.value}
+              accessibilityRole="radio"
+              accessibilityLabel={`Dock navigation to the ${option.label.toLowerCase()} edge`}
+              accessibilityState={{ checked: isSelected, disabled: isSaving }}
+              disabled={isSaving}
+              onPress={() => void onChange(option.value)}
+              style={[
+                styles.navigationDockOption,
+                isSelected && styles.navigationDockOptionSelected,
+                isSaving && styles.disabledButton,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.navigationDockOptionText,
+                  isSelected && styles.navigationDockOptionTextSelected,
+                ]}
+              >
+                {option.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+      {error ? <Text style={styles.error}>{error}</Text> : null}
+      {notice ? <Text style={styles.notice}>{notice}</Text> : null}
     </View>
   );
 }
@@ -1188,6 +1548,9 @@ const styles = StyleSheet.create({
   dashboard: {
     flex: 1,
   },
+  dashboardHorizontal: {
+    flexDirection: "row",
+  },
   dashboardContent: {
     flex: 1,
   },
@@ -1229,6 +1592,9 @@ const styles = StyleSheet.create({
     flex: 1,
     gap: 5,
   },
+  communityActions: {
+    gap: 8,
+  },
   communityWrestlerSchool: {
     color: "#f4f4f1",
     fontSize: 17,
@@ -1262,6 +1628,46 @@ const styles = StyleSheet.create({
   },
   followingButtonText: {
     color: "#f4f4f1",
+  },
+  communityBlockButton: {
+    minHeight: 40,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#70532e",
+    paddingHorizontal: 13,
+  },
+  communityBlockButtonText: {
+    color: "#f3a64a",
+    fontSize: 13,
+    fontWeight: "800",
+  },
+  blockedUserList: {
+    gap: 10,
+  },
+  blockedUserRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+    borderBottomWidth: 1,
+    borderBottomColor: "#303438",
+    paddingVertical: 8,
+  },
+  unblockButton: {
+    minHeight: 38,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: "#555b60",
+    paddingHorizontal: 12,
+  },
+  unblockButtonText: {
+    color: "#f4f4f1",
+    fontSize: 12,
+    fontWeight: "700",
   },
   profileFollowCounts: {
     flexDirection: "row",
@@ -1358,18 +1764,74 @@ const styles = StyleSheet.create({
     borderTopColor: "#303438",
     backgroundColor: "#101214",
   },
+  topNavigation: {
+    borderTopWidth: 0,
+    borderBottomWidth: 1,
+    borderBottomColor: "#303438",
+  },
+  verticalNavigation: {
+    width: 88,
+    minHeight: 0,
+    flexDirection: "column",
+    justifyContent: "space-evenly",
+    borderTopWidth: 0,
+  },
+  leftNavigation: {
+    borderRightWidth: 1,
+    borderRightColor: "#303438",
+  },
+  rightNavigation: {
+    borderLeftWidth: 1,
+    borderLeftColor: "#303438",
+  },
   navigationButton: {
     flex: 1,
     alignItems: "center",
     justifyContent: "center",
     minHeight: 62,
   },
+  verticalNavigationButton: {
+    minHeight: 48,
+    paddingHorizontal: 4,
+  },
   navigationLabel: {
     color: "#8e9397",
     fontSize: 12,
     fontWeight: "700",
   },
+  verticalNavigationLabel: {
+    fontSize: 10,
+    textAlign: "center",
+  },
   navigationLabelActive: {
+    color: "#f3a64a",
+  },
+  navigationDockOptions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  navigationDockOption: {
+    width: "48%",
+    minHeight: 44,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#303438",
+    backgroundColor: "#101214",
+  },
+  navigationDockOptionSelected: {
+    borderColor: "#f3a64a",
+    backgroundColor: "#282018",
+  },
+  navigationDockOptionText: {
+    color: "#b1b5b8",
+    fontSize: 13,
+    fontWeight: "700",
+  },
+  navigationDockOptionTextSelected: {
     color: "#f3a64a",
   },
   header: {
